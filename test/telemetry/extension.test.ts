@@ -222,8 +222,12 @@ test("a replaced worker that dies late: its words aren't heard, its exit starts 
   } finally { t.stop(); }
   expect(logs.filter((l) => l.includes("late word") || l.includes("ingest {"))).toEqual([]);
   expect(logs.filter((l) => l.includes("exited"))).toEqual([]);
-  expect(logs.filter((l) => l.includes("silent for")).length).toBe(t.stats().spawns - 1); // every restart a replacement
-  expect(t.stats().spawns).toBeGreaterThanOrEqual(4);
+  // every restart a replacement: each one logged has started, or (stopped meanwhile) was still
+  // waiting its delay; none started by the late exit
+  const silent = logs.filter((l) => l.includes("silent for")).length, { spawns, restarts } = t.stats();
+  expect(restarts).toBe(silent);
+  expect([spawns - 1, spawns]).toContain(silent);
+  expect(spawns).toBeGreaterThanOrEqual(4);
   await until(() => children("late.ts").length === 0, 10_000);
   sb.done();
 }, SLOW);
