@@ -421,28 +421,33 @@ const EXT4 = 0xef53;
 
 test("real rotations on the checkout's filesystem: a fresh log on a reused inode is read (ext4 reuses it)", () => {
   mkdirSync(DISK, { recursive: true });
-  const dir = mkdtempSync(join(DISK, "ingest-"));
-  try {
-    const { roots, x } = traceRoot(dir);
-    const db = openDb(join(dir, "t.db"));
-    writeFileSync(x, trace(101));
-    ingestOnce(db, roots);
-    const first = statSync(x).ino;
-    renameSync(x, x + ".1"); // rotation 1
-    writeFileSync(x, trace(102));
-    renameSync(x, x + ".1"); // rotation 2: record 1's generation is dropped, its inode freed
-    writeFileSync(x, trace(103)); // …and on ext4 the fresh log gets that inode
-    const reused = statSync(x).ino === first;
-    if (statfsSync(dir).type === EXT4) expect(reused).toBe(true);
-    else console.log(`(not ext4: the inode was ${reused ? "" : "not "}reused)`);
-    expect(ingestOnce(db, roots).traces).toBe(2);
-    expect(keys(db)).toEqual(["req_p101", "req_p102", "req_p103"]);
-    db.close();
-    const again = openDb(join(dir, "t.db"));
-    expect(ingestOnce(again, roots).traces).toBe(0);
-    expect(keys(again)).toEqual(["req_p101", "req_p102", "req_p103"]);
-    again.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  // ext4 usually hands the freed inode straight back, but a file created meanwhile by anything
+  // else on the filesystem can take it first: try until it happens; every try must read all
+  let tries = 0, reused = 0;
+  for (; tries < 25 && !reused; tries++) {
+    const dir = mkdtempSync(join(DISK, "ingest-"));
+    try {
+      const { roots, x } = traceRoot(dir);
+      const db = openDb(join(dir, "t.db"));
+      writeFileSync(x, trace(101));
+      ingestOnce(db, roots);
+      const first = statSync(x).ino;
+      renameSync(x, x + ".1"); // rotation 1
+      writeFileSync(x, trace(102));
+      renameSync(x, x + ".1"); // rotation 2: record 1's generation is dropped, its inode freed
+      writeFileSync(x, trace(103)); // …and on ext4 the fresh log usually gets that inode
+      if (statSync(x).ino === first) reused++;
+      expect(ingestOnce(db, roots).traces).toBe(2);
+      expect(keys(db)).toEqual(["req_p101", "req_p102", "req_p103"]);
+      db.close();
+      const again = openDb(join(dir, "t.db"));
+      expect(ingestOnce(again, roots).traces).toBe(0);
+      expect(keys(again)).toEqual(["req_p101", "req_p102", "req_p103"]);
+      again.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
+  if (statfsSync(DISK).type === EXT4) expect(reused).toBe(1); // the case was met, not skipped
+  else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
 });

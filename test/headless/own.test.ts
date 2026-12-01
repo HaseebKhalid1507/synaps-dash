@@ -77,14 +77,20 @@ test("the stale check across its async boundary: a regular file, a dangling syml
   ];
   // On ext4 the scenario is real: unlink a dead socket, bind a listener at its path, and the
   // listener has the dead one's inode. A (dev, ino) taken before the probe proves nothing then.
+  // (Usually at once; a file created meanwhile by anything else can take the inode first, so try.)
   const d0 = runDir(DISK);
   if (statfsSync(d0).type === EXT4) {
-    const p = join(d0, "x.sock");
-    deadSocket(p);
-    const before = lstatSync(p).ino;
-    unlinkSync(p);
-    const l = stranger(p);
-    try { expect(lstatSync(p).ino).toBe(before); } finally { l.stop(true); }
+    let reused = false;
+    for (let i = 0; i < 25 && !reused; i++) {
+      const p = join(d0, `x${i}.sock`);
+      deadSocket(p);
+      const before = lstatSync(p).ino;
+      unlinkSync(p);
+      const l = stranger(p);
+      reused = lstatSync(p).ino === before;
+      l.stop(true);
+    }
+    expect(reused).toBe(true);
   }
   for (const [parent, what, put, intact] of replacements.flatMap((r) => [tmpdir(), DISK].map((parent) => [parent, ...r] as const))) {
     const p = join(runDir(parent), "synaps-telemetry.sock");
@@ -94,6 +100,9 @@ test("the stale check across its async boundary: a regular file, a dangling syml
     try {
       const claiming = claim(p).then((o: Owner | void) => { (o as Owner | undefined)?.release?.(); return "claimed"; }, (e) => e);
       await waitFor("the probe's result", () => h.s.settled);
+      // while the probe is out the socket has a second name, the pin: its inode can't be freed,
+      // so nothing put at the path meanwhile can have its number, on any filesystem
+      expect(lstatSync(p).nlink).toBe(2);
       unlinkSync(p);
       undo = put(p);
       h.release();
@@ -140,6 +149,7 @@ test("a dangling symlink or a regular file at the path is refused and left alone
   const [o1, o2] = await Promise.all([claim(p1), claim(p2)]);
   const [s1, s2] = [serve(o1, info, log), serve(o2, info, log)];
   try {
+    expect(readdirSync(d).filter((n) => n.includes(".pin."))).toEqual([]); // the stale socket's pin went with it
     for (const p of [p1, p2]) {
       expect(JSON.parse(await ask(p)).result).toBe("ours");
       expect((lstatSync(p).mode & 0o777).toString(8)).toBe("600");
