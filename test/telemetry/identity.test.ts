@@ -360,7 +360,7 @@ const saved = (db: any) => db.query("SELECT source, inode, offset, size, missing
 const skips = (db: any) => [Number(meta(db, "skipped_special")), Number(meta(db, "count_skipped"))];
 const proved = (st: { by_birth: number; by_stamp: number; by_content: number }) => st.by_birth + st.by_stamp + st.by_content;
 
-test("logs ingest can't reach for two passes (their directory unlistable, or listable and not searchable, or not a directory; a file unopenable): errors, no state ages out, nothing counts lost; once they can be read, nothing is read again", () => {
+test("logs ingest can't reach for two passes (their directory unlistable, or listable and not searchable, or searchable and not listable, or not a directory; a file unopenable): errors, no state ages out, nothing counts lost; once they can be read, nothing is read again", () => {
   if (process.getuid?.() === 0) return console.log("(root reads anything: EACCES can't be tested)");
   sb = sandbox();
   const roots = [resolveRoot("bella", sb.bella)];
@@ -373,12 +373,14 @@ test("logs ingest can't reach for two passes (their directory unlistable, or lis
   for (const [what, code, shut, open] of [
     ["the cache directory unlistable (0000)", "EACCES", () => chmodSync(cache, 0o000), () => chmodSync(cache, 0o755)],
     ["the cache directory listable, not searchable (0444)", "EACCES", () => chmodSync(cache, 0o444), () => chmodSync(cache, 0o755)],
+    ["the cache directory searchable, not listable (0111): its rotated generations can't be known", "EACCES", () => chmodSync(cache, 0o111), () => chmodSync(cache, 0o755)],
     ["a file where the cache directory was", "ENOTDIR", () => { renameSync(cache, cache + ".away"); writeFileSync(cache, "not a directory"); }, () => { rmSync(cache); renameSync(cache + ".away", cache); }],
     ["the api-log", "EACCES", () => chmodSync(join(cache, "api-log.jsonl"), 0o000), () => chmodSync(join(cache, "api-log.jsonl"), 0o644)],
   ] as const) {
     shut();
     try {
       for (let i = 0; i < 2; i++) {
+        db.query("DELETE FROM meta WHERE key = 'last_error'").run(); // this pass's, not one before
         const st = ingestOnce(db, roots);
         expect([what, st.errors > 0, String(meta(db, "last_error")).includes(code), st.lost_bytes, skips(db)]).toEqual([what, true, true, 0, skipped]);
       }
@@ -411,6 +413,7 @@ test("an I/O error on a log, identifying it (its status, before it counts as see
     const spy = inject();
     try {
       for (let i = 0; i < 2; i++) {
+        db.query("DELETE FROM meta WHERE key = 'last_error'").run();
         const st = ingestOnce(db, roots, FAST);
         expect([what, st.errors, String(meta(db, "last_error")).includes("EIO"), st.lost_bytes, st.traces]).toEqual([what, 1, true, 0, 0]);
       }
@@ -446,6 +449,7 @@ test("a home root whose layout can't be told when the extension starts (the home
     try {
       roots = [resolveRoot("bella", home)]; // the extension (re)starting now
       for (let i = 0; i < 2; i++) {
+        db.query("DELETE FROM meta WHERE key = 'last_error'").run();
         const st = ingestOnce(db, roots, FAST);
         expect([what, st.errors > 0, String(meta(db, "last_error")).includes("EACCES"), st.lost_bytes, st.pruned]).toEqual([what, true, true, 0, 0]);
       }
