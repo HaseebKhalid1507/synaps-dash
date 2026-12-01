@@ -3,7 +3,7 @@
 // (protocol.ts: one request line in, one reply line out). The end-to-end behaviour through the
 // real extension is in socket.test.ts.
 import { test, expect } from "bun:test";
-import { Conn } from "../../socket.ts";
+import { Conn, LIMITS } from "../../socket.ts";
 import { dispatch, Fail, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, type Deps } from "../../protocol.ts";
 
 /** A socket that takes at most `room` bytes until the next drain, like a full kernel buffer. */
@@ -465,4 +465,68 @@ test("a param value the method refuses is bad_params whatever the method's state
   expect(await st("telemetry.sessions", { sort: "updated", q: "x" })).toBe("unavailable");
   expect(await st("config.set", { key: "thinking", value: "low" })).toBe("config_set_off");
   expect(await st("config.set", { key: "favorite_models", value: null })).toBe("config_set_off");
+});
+
+// ── the byte cap is an invariant (review round 3) ──
+// max_pending_bytes bounds what a connection holds read and not answered, right after any read:
+// of a read that would take it past, the whole lines that fit are kept (in order) and answered,
+// the rest is refused (`overloaded`), then the end.
+
+/** A valid request line of exactly `n` bytes, without its newline (the protocol's largest: 65,536). */
+const sized = (id: number, n = MAX_REQUEST_BYTES) => {
+  const bare = JSON.stringify({ id, method: "telemetry.sessions", params: { q: "" } });
+  return JSON.stringify({ id, method: "telemetry.sessions", params: { q: "x".repeat(n - bare.length) } }) + "\n";
+};
+
+test("default limits: a held 64 KiB request and 16 more in one read: right after it, what's held is within max_pending_bytes; the 14 that fit are answered, then overloaded", async () => {
+  expect(sized(1).length).toBe(MAX_REQUEST_BYTES + 1);
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let first = true;
+  const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); });
+  c.data(Buffer.from(sized(1)));
+  await tick();
+  expect(c.backlog()).toEqual({ active: 1, queued: 0, unsplit: 0, bytes: MAX_REQUEST_BYTES + 1 });
+  c.data(Buffer.from(Array.from({ length: 16 }, (_, i) => sized(i + 2)).join("")));
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIMITS.maxPendingBytes); // right after the read
+  expect(c.pending()).toEqual({ requests: 15, bytes: 15 * (MAX_REQUEST_BYTES + 1) }); // 16 would be 1,048,592
+  await tick();
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIMITS.maxPendingBytes);
+  release();
+  await settle(c, s, Infinity, 20);
+  expect(ids(s)).toEqual([...Array.from({ length: 15 }, (_, i) => i + 1), "overloaded"]);
+  expect(s.ended).toBe(true);
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+});
+
+test("a smaller cap (100,000), a held 60,057-byte request and one more: the second would cross it, so it's refused, not kept", async () => {
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const c = new Conn(s, async (l) => { await gate; return echo(l); }, { pauseRequests: 100, pauseBytes: 1 << 30, maxPendingBytes: 100_000 });
+  c.data(Buffer.from(big(1)));
+  await tick();
+  c.data(Buffer.from(big(2)));
+  expect(c.pending()).toEqual({ requests: 1, bytes: big(1).length }); // right after the read
+  release();
+  await settle(c, s, Infinity, 20);
+  expect(ids(s)).toEqual([1, "overloaded"]);
+  expect(s.ended).toBe(true);
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+});
+
+test("a writer that takes nothing: the first reply waits, 16 max-size lines in one read: within the cap right after it; once the writer takes, every kept one is answered in order, then overloaded", async () => {
+  const s = psink(0);
+  const c = new Conn(s, echo);
+  c.data(Buffer.from(sized(1)));
+  for (let i = 0; i < 5; i++) await tick();
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 }); // answered: its reply waits for the writer
+  c.data(Buffer.from(Array.from({ length: 16 }, (_, i) => sized(i + 2)).join("")));
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIMITS.maxPendingBytes); // right after the read
+  expect(c.pending()).toEqual({ requests: 15, bytes: 15 * (MAX_REQUEST_BYTES + 1) });
+  await settle(c, s, Infinity, 50);
+  expect(ids(s)).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), "overloaded"]);
+  expect(s.ended).toBe(true);
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
 });
