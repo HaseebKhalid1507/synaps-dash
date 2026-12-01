@@ -3,6 +3,7 @@ import { test, expect } from "bun:test";
 import { writeFileSync, readFileSync, readdirSync, readlinkSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { startTelemetry, telemetryConfig, defaultDbPath } from "../../telemetry/extension.ts";
+import { resolveRoot } from "../../telemetry/ingest.ts";
 import { sandbox, synthRoot, PERF, SLOW, relaxTimeouts } from "./helpers.ts";
 
 relaxTimeouts();
@@ -180,6 +181,24 @@ test("an old worker's exit never starts another one: one live worker at a time, 
   expect(logs.filter((l) => l.includes("exited")).length).toBe(0); // a replaced worker's exit is not news
   expect(await until(() => children("silent2.ts").length === 0, 10_000)).toBe(true);
   sb.done();
+}, SLOW);
+
+test("the real worker beats while a pass reads: its first word is a beat, before the pass is done", async () => {
+  const sb = sandbox();
+  const said: string[] = [];
+  const w = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "telemetry", "worker.ts")], {
+    stdio: ["ignore", "ignore", "inherit"], serialization: "json", ipc(m: any) { said.push(m?.type); },
+  });
+  try {
+    w.send({ dbPath: sb.db, roots: [resolveRoot("bella", sb.bella), resolveRoot("jade", sb.jade)], intervalMs: 600_000, releasesRepo: null });
+    expect(await until(() => said.includes("pass"))).toBe(true);
+    expect(said[0]).toBe("beat");
+    expect(said.indexOf("beat")).toBeLessThan(said.indexOf("pass"));
+  } finally {
+    w.kill("SIGKILL");
+    await w.exited;
+    sb.done();
+  }
 }, SLOW);
 
 test("a replaced worker that dies late: its words aren't heard, its exit starts nothing", async () => {
