@@ -665,3 +665,23 @@ test("draining what a read past the cap kept, the writer taking a little at a ti
   expect(ids(s)).toEqual([...range(0, 4), "overloaded"]);
   expect(s.ended).toBe(true);
 });
+
+test("a read past the cap whose first line not kept is itself over the request limit: the requests before it are answered, then too_large, as without the cap", async () => {
+  for (const [what, tail] of [
+    ["unfinished", "z".repeat(LIMITS.maxPendingBytes)],
+    ["whole", JSON.stringify({ id: 999, method: "info", params: { q: "x".repeat(LIMITS.maxPendingBytes) } }) + "\n" + req(1000)],
+  ] as const) {
+    const h = recorder(true);
+    const s = psink(Infinity);
+    const c = (h.conn = new Conn(s, h.handle));
+    c.data(Buffer.from(req(0)));
+    await tick();
+    c.data(Buffer.from(small(1, 20) + tail));
+    expect([what, c.backlog()]).toEqual([what, { active: 1, queued: 16, unsplit: 4, bytes: req(0).length + small(1, 20).length }]);
+    h.release();
+    await settle(c, s, Infinity, 20);
+    expect([what, h.seen]).toEqual([what, range(0, 20)]);
+    expect([what, ids(s)]).toEqual([what, [...range(0, 20), "too_large"]]);
+    expect([what, s.ended, c.backlog()]).toEqual([what, true, EMPTY]);
+  }
+});
