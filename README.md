@@ -136,7 +136,7 @@ Any other top-level key is refused.
 | `config_set_off` | `config.set` while `remote_config` is off (see below) | stays open |
 | `conflict` | `config.set` couldn't write: a profile with no config of its own, the lock held by another writer for 3 s, or an I/O error | stays open |
 | `internal` | a method failed unexpectedly. The details go to the extension's log only. | stays open |
-| `overloaded` | (`id` null) a read would take what's read and not answered past `max_pending_bytes`: of it, the whole requests that fit are kept and answered first (in order), then this error, then the server closes the connection; **or** a connection beyond `max_connections`, answered with only this | closed |
+| `overloaded` | (`id` null) a read would take what's read and not answered past `max_pending_bytes`: of it, the whole requests that fit are kept and answered first (in order), then this error (`too_large` instead if the first line not kept is over the request limit), then the server closes the connection; **or** a connection beyond `max_connections`, answered with only this | closed |
 
 ### Limits
 
@@ -163,7 +163,8 @@ about 60 KB (its `dash.rs`). `telemetry.session` grows with a session's requests
   reply before it is out, so a client that doesn't read its replies stops its own requests.
   The cap is `max_pending_bytes`, and what a connection holds never passes it: of a read that
   would take it past (bytes already in flight when reading stopped), the whole requests that
-  fit are kept, and the rest is refused with `overloaded` as above.
+  fit are kept, with those read before it, and all are answered in turn; the rest is refused
+  with `overloaded` as above.
 - **Stalls:** a connection holding work that makes no progress for `stall_ms` is closed,
   without a reply: a request line left unfinished while the server reads, a reply the client
   takes none of, or a request its method doesn't answer. An idle connection, with nothing sent

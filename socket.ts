@@ -14,10 +14,11 @@
 // fill and the client's writes wait) until it drains. One read can still bring in many more
 // lines (they're counted, and answered in turn), but what's held never passes max_pending_bytes:
 // of a read that would take it past, the whole lines that fit are kept (and answered in turn),
-// the rest is refused: `overloaded` after them, then the end. A connection holding work
-// that makes no progress for stall_ms is closed: a request line left unfinished (while we
-// read), a reply the client takes none of, a request its method doesn't answer. An idle
-// connection, holding nothing, is kept as long as the client likes.
+// the rest is refused: `overloaded` after them (`too_large` if its first line is over the
+// request limit), then the end. A connection holding work that makes no progress for stall_ms
+// is closed: a request line left unfinished (while we read), a reply the client takes none of,
+// a request its method doesn't answer. An idle connection, holding nothing, is kept as long as
+// the client likes.
 // A server holds at most max_connections; one more is answered `overloaded` and closed.
 
 import { lstatSync, unlinkSync, linkSync, renameSync, openSync, closeSync, readdirSync, constants } from "node:fs";
@@ -71,6 +72,9 @@ export class Conn {
   private busy = false;
   /** No more input is read: a refusal is queued (or the peer is gone). */
   private stopped = false;
+  /** A read went past max_pending_bytes: no more input is read, and this refusal is queued once
+   *  the whole lines kept are all split off. */
+  private due: Refusal | null = null;
   /** End the connection once `out` is written. */
   private ending = false;
   /** The peer is gone, or we closed it: nothing more is written or held. */
@@ -104,7 +108,7 @@ export class Conn {
   }
 
   data(chunk: Uint8Array) {
-    if (this.stopped) return;
+    if (this.stopped || this.due) return;
     const t = this.now();
     const c = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     this.inBuf = this.inBuf.length ? Buffer.concat([this.inBuf, c]) : Buffer.from(c);
@@ -119,15 +123,25 @@ export class Conn {
     void this.pump();
   }
 
-  /** A read took the backlog past max_pending_bytes: keep, in order, the whole lines that fit
-   *  (and that the queue has room for), refuse the rest. What's held never passes the cap. */
+  /** A read took the backlog past max_pending_bytes: nothing more is read. Of what isn't split
+   *  off, the whole lines that fit are kept, in order, and split off and answered in turn as the
+   *  queue has room; once they all are, the refusal, then the end: `overloaded`, or `too_large`
+   *  if the first line not kept is over the request limit (as it would be without the cap). A
+   *  line over the limit among those kept is refused at its turn (too_large). What's held never
+   *  passes the cap. */
   private overflow() {
     const room = this.lim.maxPendingBytes - this.activeBytes - this.queuedBytes;
-    let cut = 0;
-    for (let nl = this.inBuf.indexOf(NL); nl >= 0 && nl < room; nl = this.inBuf.indexOf(NL, nl + 1)) cut = nl + 1;
+    let cut = 0, lines = 0;
+    for (let nl = this.inBuf.indexOf(NL); nl >= 0 && nl < room; nl = this.inBuf.indexOf(NL, nl + 1)) { cut = nl + 1; lines++; }
+    const next = this.inBuf.indexOf(NL, cut);
+    this.due = (next < 0 ? this.inBuf.length : next) - cut > this.lim.maxRequest ? "too_large" : "overloaded";
     this.inBuf = Buffer.from(this.inBuf.subarray(0, cut));
-    this.fill(); // a line over the request limit among them is refused first (too_large)
-    if (!this.stopped) this.refuse("overloaded"); // (which leaves nothing unsplit)
+    this.unsplit = lines;
+    this.partialSince = null; // the line not kept, if unfinished, is refused: no clock
+    // Reading doesn't start again meanwhile: while kept lines remain, the queue is full
+    // (pause_requests), and the refusal is queued as the last one is split off.
+    this.fill();
+    void this.pump();
   }
 
   /** The socket has room again. */
@@ -160,12 +174,16 @@ export class Conn {
   }
 
   /** Split complete lines off `inBuf` while the queue has room. A line over the limit, whole or
-   *  still unfinished, is refused once the lines before it are queued. */
+   *  still unfinished, is refused once the lines before it are queued; past the cap, the refusal
+   *  due is queued once every line kept is. */
   private fill() {
     while (!this.stopped && this.queue.length < this.lim.pauseRequests) {
       const nl = this.inBuf.indexOf(NL);
       if ((nl < 0 ? this.inBuf.length : nl) > this.lim.maxRequest) return this.refuse("too_large");
-      if (nl < 0) return;
+      if (nl < 0) {
+        if (this.due) this.refuse(this.due);
+        return;
+      }
       this.queue.push(Buffer.from(this.inBuf.subarray(0, nl))); // a copy: the read buffer isn't kept for it
       this.queuedBytes += nl + 1;
       this.unsplit--;
