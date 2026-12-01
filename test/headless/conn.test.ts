@@ -254,7 +254,7 @@ test("the request being answered counts toward the pause: 16 requests, the first
   expect(ids(s)).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
 });
 
-test("the cap counts the request being answered: held, it and the next one are past max_pending_bytes: overloaded after them", async () => {
+test("the cap counts the request being answered: held, it and the next one would pass max_pending_bytes: the next is refused (overloaded)", async () => {
   const s = psink(Infinity);
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
@@ -262,11 +262,12 @@ test("the cap counts the request being answered: held, it and the next one are p
   c.data(Buffer.from(big(1)));
   await tick();
   expect(c.backlog()).toEqual({ active: 1, queued: 0, unsplit: 0, bytes: big(1).length });
-  c.data(Buffer.from(big(2))); // 120,114 bytes not answered: over the cap (the request split off is still answered)
+  c.data(Buffer.from(big(2))); // with it, 120,114 bytes not answered: over the cap, so it isn't kept
+  expect(c.backlog()).toEqual({ active: 1, queued: 0, unsplit: 0, bytes: big(1).length });
   await tick();
   release();
   await settle(c, s, Infinity, 20);
-  expect(ids(s)).toEqual([1, 2, "overloaded"]);
+  expect(ids(s)).toEqual([1, "overloaded"]);
   expect(s.ended).toBe(true);
   expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
 });

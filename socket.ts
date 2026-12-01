@@ -12,8 +12,9 @@
 // complete lines not yet split off, and an unfinished line. pending() counts all of it. Once
 // that is pause_requests request lines or pause_bytes bytes, reading stops (the kernel's buffers
 // fill and the client's writes wait) until it drains. One read can still bring in many more
-// lines (they're counted, and answered in turn), but past max_pending_bytes it is refused: the
-// requests before it are answered, then `overloaded`, then the end. A connection holding work
+// lines (they're counted, and answered in turn), but what's held never passes max_pending_bytes:
+// of a read that would take it past, the whole lines that fit are kept (and answered in turn),
+// the rest is refused: `overloaded` after them, then the end. A connection holding work
 // that makes no progress for stall_ms is closed: a request line left unfinished (while we
 // read), a reply the client takes none of, a request its method doesn't answer. An idle
 // connection, holding nothing, is kept as long as the client likes.
@@ -35,7 +36,7 @@ export type Limits = {
   pauseRequests: number;
   /** stop reading at this many bytes read and not answered */
   pauseBytes: number;
-  /** past this many bytes read and not answered, the connection is refused (`overloaded`) */
+  /** at most this many bytes read and not answered: a read past it is refused (`overloaded`) */
   maxPendingBytes: number;
   /** a connection holding work that makes no progress for this long is closed */
   stallMs: number;
@@ -111,11 +112,25 @@ export class Conn {
     // an unfinished line's clock starts at its first byte; a newline in this read ended the one before
     if (!this.inBuf.length || this.inBuf[this.inBuf.length - 1] === NL) this.partialSince = null;
     else if (this.partialSince === null || c.includes(NL)) this.partialSince = t;
+    if (this.pending().bytes > this.lim.maxPendingBytes) return this.overflow();
     this.fill();
     if (this.stopped) return;
-    if (this.pending().bytes > this.lim.maxPendingBytes) return this.refuse("overloaded");
     this.throttle();
     void this.pump();
+  }
+
+  /** A read took the backlog past max_pending_bytes: keep, in order, the whole lines that fit
+   *  (and that the queue has room for), refuse the rest. What's held never passes the cap. */
+  private overflow() {
+    const room = this.lim.maxPendingBytes - this.activeBytes - this.queuedBytes;
+    let cut = 0;
+    for (let nl = this.inBuf.indexOf(NL); nl >= 0 && nl < room; nl = this.inBuf.indexOf(NL, nl + 1)) cut = nl + 1;
+    this.inBuf = Buffer.from(this.inBuf.subarray(0, cut));
+    this.unsplit = 0;
+    for (let i = this.inBuf.indexOf(NL); i >= 0; i = this.inBuf.indexOf(NL, i + 1)) this.unsplit++;
+    this.partialSince = null;
+    this.fill(); // a line over the request limit among them is refused first (too_large)
+    if (!this.stopped) this.refuse("overloaded");
   }
 
   /** The socket has room again. */
