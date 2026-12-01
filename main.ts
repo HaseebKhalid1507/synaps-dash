@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { startTelemetry, telemetryConfig, type Telemetry } from "./telemetry/extension.ts";
 import { configSnapshot, readConfig, setConfig, type ConfigCtx } from "./config.ts";
 import { dispatch, METHOD_NAMES, PROTOCOL, SERVICE, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, type Deps } from "./protocol.ts";
-import { claim, serve, type Owner, type Served } from "./socket.ts";
+import { claim, serve, LIMITS, type Owner, type Served } from "./socket.ts";
 
 const VERSION = "0.2.0";
 const log = (...a: unknown[]) => process.stderr.write(`[synaps-dash] ${a.map(String).join(" ")}\n`);
@@ -194,7 +194,11 @@ async function start() {
       daemon: { pid: d.pid, profile, daemon_version: d.daemon_version, protocol_version: d.protocol_version },
       telemetry: telemetry?.query ? { enabled: true, why: null } : { enabled: false, why: telemetry?.why ?? "telemetry is starting" },
       config_set: configSetOn ? "on" : "off",
-      limits: { max_request_bytes: MAX_REQUEST_BYTES, max_response_bytes: MAX_RESPONSE_BYTES },
+      limits: {
+        max_request_bytes: MAX_REQUEST_BYTES, max_response_bytes: MAX_RESPONSE_BYTES,
+        max_pending_requests: LIMITS.maxPending, max_pending_bytes: LIMITS.maxPendingBytes,
+        max_connections: LIMITS.maxConnections, stall_ms: LIMITS.stallMs,
+      },
       methods: METHOD_NAMES,
     }),
     telemetry: () => ({ q: telemetry?.query ?? null, why: telemetry?.why ?? "telemetry is starting" }),

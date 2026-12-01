@@ -93,7 +93,10 @@ describe("the default daemon's socket", () => {
     expect(i.daemon).toEqual({ pid: e.daemonPid, profile: null, daemon_version: "0.12.0-fake", protocol_version: 3 });
     expect(i.telemetry).toEqual({ enabled: true, why: null });
     expect(i.config_set).toBe("off");
-    expect(i.limits).toEqual({ max_request_bytes: 65536, max_response_bytes: 4194304 });
+    expect(i.limits).toEqual({
+      max_request_bytes: 65536, max_response_bytes: 4194304,
+      max_pending_requests: 16, max_pending_bytes: 1048576, max_connections: 16, stall_ms: 30000,
+    });
     expect(i.methods).toEqual(METHODS);
   });
 

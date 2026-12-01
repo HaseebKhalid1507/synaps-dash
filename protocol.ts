@@ -19,7 +19,7 @@ export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export type ErrorCode =
   | "bad_request" | "too_large" | "unknown_method" | "bad_params" | "not_found"
-  | "unavailable" | "config_set_off" | "conflict" | "internal";
+  | "unavailable" | "config_set_off" | "conflict" | "internal" | "overloaded";
 
 /** A refusal with its code; any other throw is `internal`. */
 export class Fail extends Error {

@@ -5,41 +5,100 @@
 // lines split at the byte level (a 0x0A never occurs inside a UTF-8 sequence, so a character
 // split across reads is never cut), each line answered in order, and the answer written through
 // a socket that may take only part of it until the next drain.
+//
+// What a connection may hold (LIMITS, in info.limits): one reply waiting for the client (at most
+// max_response_bytes; the next request is only worked on once it is out), at most max_pending
+// requests read but not answered, and the bytes read but not answered (those requests, an
+// unfinished line, lines not yet split off) under max_pending_bytes. From pause_bytes, or a
+// full queue, reading stops (the kernel's buffers fill and the client's writes wait) until the
+// backlog drains. A read that still takes it past max_pending_bytes (the bytes in flight when
+// reading stopped) is refused: the requests before it are answered, then `overloaded`, then
+// the end. A connection holding work that makes no progress for stall_ms is closed: a request
+// line left unfinished (while we read), a reply the client takes none of, a request its method
+// doesn't answer. An idle connection, holding nothing, is kept as long as the client likes.
+// A server holds at most max_connections; one more is answered `overloaded` and closed.
 
 import { lstatSync, unlinkSync, linkSync, renameSync, openSync, closeSync, constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { libcFlock, LOCK_EX, LOCK_NB } from "./flock.ts";
 import { errorLine, MAX_REQUEST_BYTES } from "./protocol.ts";
 
-/** The part of a socket a connection writes to. `write` returns how many bytes it took. */
-export type Sink = { write(b: Uint8Array): number; end(): void };
+/** The part of a socket a connection writes to. `write` returns how many bytes it took;
+ *  pause/resume stop and restart reading (a transport without them is bounded all the same). */
+export type Sink = { write(b: Uint8Array): number; end(): void; pause?(): void; resume?(): void };
+
+export type Limits = {
+  /** one request line, without its newline */
+  maxRequest: number;
+  /** requests read but not yet answered */
+  maxPending: number;
+  /** stop reading at this many bytes read but not answered */
+  pauseBytes: number;
+  /** past this many, the connection is refused (`overloaded`) */
+  maxPendingBytes: number;
+  /** a connection holding work that makes no progress for this long is closed */
+  stallMs: number;
+};
+export type ServeLimits = Limits & { maxConnections: number; sweepMs: number };
+
+export const LIMITS: ServeLimits = {
+  maxRequest: MAX_REQUEST_BYTES,
+  maxPending: 16,
+  pauseBytes: 256 * 1024,
+  maxPendingBytes: 1024 * 1024,
+  stallMs: 30_000,
+  maxConnections: 16,
+  sweepMs: 1_000,
+};
 
 const NL = 0x0a;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+type Refusal = "too_large" | "overloaded";
 
 export class Conn {
+  private lim: Limits;
+  /** Bytes read and not yet split off into `queue` (an unfinished line, or lines past its room). */
   private inBuf = Buffer.alloc(0);
-  private queue: (Buffer | "too_large")[] = [];
+  private queue: (Buffer | Refusal)[] = [];
+  private queuedBytes = 0;
   private out = Buffer.alloc(0);
   private busy = false;
-  /** No more input is read: a line passed the limit (or the peer closed). */
+  /** No more input is read: a refusal is queued (or the peer is gone). */
   private stopped = false;
   /** End the connection once `out` is written. */
   private ending = false;
+  /** The peer is gone, or we closed it: nothing more is written or held. */
+  private closed = false;
+  private paused = false;
+  /** When the unfinished line at the end of `inBuf` began (its clock restarts when reading does). */
+  private partialSince: number | null = null;
+  /** A reply waiting: when the client last took any of it. */
+  private outSince: number | null = null;
+  /** A request being answered: since when. */
+  private handlingSince: number | null = null;
 
-  constructor(private sink: Sink, private handle: (line: string) => Promise<string>, private maxRequest = MAX_REQUEST_BYTES) {}
+  /** `limits` as a number is the request-line limit alone (the rest default). */
+  constructor(private sink: Sink, private handle: (line: string) => Promise<string>, limits: number | Partial<Limits> = {}, private now: () => number = Date.now) {
+    this.lim = { ...LIMITS, ...(typeof limits === "number" ? { maxRequest: limits } : limits) };
+  }
+
+  /** Requests read but not answered, and the bytes they and anything not yet split off hold. */
+  pending(): { requests: number; bytes: number } {
+    return { requests: this.queue.filter((q) => typeof q !== "string").length, bytes: this.queuedBytes + this.inBuf.length };
+  }
 
   data(chunk: Uint8Array) {
     if (this.stopped) return;
-    this.inBuf = this.inBuf.length ? Buffer.concat([this.inBuf, chunk]) : Buffer.from(chunk);
-    let nl: number;
-    while ((nl = this.inBuf.indexOf(NL)) >= 0) {
-      const line = this.inBuf.subarray(0, nl);
-      this.inBuf = this.inBuf.subarray(nl + 1);
-      if (line.length > this.maxRequest) return this.overflow();
-      this.queue.push(line);
-    }
-    if (this.inBuf.length > this.maxRequest) return this.overflow();
+    const t = this.now();
+    const c = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    this.inBuf = this.inBuf.length ? Buffer.concat([this.inBuf, c]) : Buffer.from(c);
+    // an unfinished line's clock starts at its first byte; a newline in this read ended the one before
+    if (!this.inBuf.length || this.inBuf[this.inBuf.length - 1] === NL) this.partialSince = null;
+    else if (this.partialSince === null || c.includes(NL)) this.partialSince = t;
+    this.fill();
+    if (this.stopped) return;
+    if (this.queuedBytes + this.inBuf.length > this.lim.maxPendingBytes) return this.refuse("overloaded");
+    this.throttle();
     void this.pump();
   }
 
@@ -49,18 +108,62 @@ export class Conn {
     void this.pump();
   }
 
-  /** The peer is gone: nothing more is read or written. */
+  /** The peer is gone: nothing more is read, written or kept. */
   close() {
-    this.stopped = true;
+    this.closed = this.stopped = true;
     this.queue = [];
+    this.queuedBytes = 0;
+    this.inBuf = Buffer.alloc(0);
+    this.out = Buffer.alloc(0);
+    this.partialSince = this.outSince = null;
   }
 
-  /** A line passed the limit: the requests before it are still answered, then `too_large`
-   *  (with id null: the line was never parsed), then the end. Nothing after it is read. */
-  private overflow() {
+  /** Why this connection should be closed now, or null: work held with no progress for stallMs.
+   *  An idle connection is never stalled. */
+  stalled(now = this.now()): string | null {
+    if (this.closed) return null;
+    const s = Math.round(this.lim.stallMs / 1000);
+    const over = (since: number | null) => since !== null && now - since >= this.lim.stallMs;
+    if (!this.paused && over(this.partialSince)) return `a request line left unfinished for ${s}s`;
+    if (over(this.outSince)) return `a reply not taken by the client for ${s}s`;
+    if (over(this.handlingSince)) return `a request not answered after ${s}s`;
+    return null;
+  }
+
+  /** Split complete lines off `inBuf` while the queue has room. A line over the limit, whole or
+   *  still unfinished, is refused once the lines before it are queued. */
+  private fill() {
+    while (!this.stopped && this.queue.length < this.lim.maxPending) {
+      const nl = this.inBuf.indexOf(NL);
+      if ((nl < 0 ? this.inBuf.length : nl) > this.lim.maxRequest) return this.refuse("too_large");
+      if (nl < 0) return;
+      this.queue.push(Buffer.from(this.inBuf.subarray(0, nl))); // a copy: the read buffer isn't kept for it
+      this.queuedBytes += nl + 1;
+      this.inBuf = this.inBuf.subarray(nl + 1);
+    }
+  }
+
+  /** Stop reading while the backlog is at its budget; read again once it isn't. */
+  private throttle() {
+    if (this.stopped) return;
+    const full = this.queue.length >= this.lim.maxPending || this.queuedBytes + this.inBuf.length >= this.lim.pauseBytes;
+    if (full && !this.paused) {
+      this.paused = true;
+      this.sink.pause?.();
+    } else if (!full && this.paused) {
+      this.paused = false;
+      if (this.partialSince !== null) this.partialSince = this.now(); // the client couldn't send it meanwhile
+      this.sink.resume?.();
+    }
+  }
+
+  /** Refuse what follows: the requests already queued are still answered, then the refusal
+   *  (id null: its line was never parsed), then the end. Nothing more is read. */
+  private refuse(why: Refusal) {
     this.stopped = true;
     this.inBuf = Buffer.alloc(0);
-    this.queue.push("too_large");
+    this.partialSince = null;
+    this.queue.push(why);
     void this.pump();
   }
 
@@ -69,19 +172,28 @@ export class Conn {
     this.busy = true;
     try {
       // one request at a time, and none while an earlier reply still waits for room
-      while (this.queue.length && !this.out.length) {
+      while (!this.closed && this.queue.length && !this.out.length) {
         const raw = this.queue.shift()!;
-        if (raw === "too_large") {
+        if (typeof raw === "string") {
           this.queue = [];
+          this.queuedBytes = 0;
           this.ending = true;
-          this.send(errorLine(null, "too_large", `a request line is at most ${this.maxRequest} bytes`));
+          this.send(raw === "too_large"
+            ? errorLine(null, "too_large", `a request line is at most ${this.lim.maxRequest} bytes`)
+            : errorLine(null, "overloaded", `more than ${this.lim.maxPendingBytes} bytes of requests not yet answered: read the replies before sending more`));
           return;
         }
+        this.queuedBytes -= raw.length + 1;
+        this.fill();
+        this.throttle();
         let text: string;
         try { text = utf8.decode(raw); } catch { this.send(errorLine(null, "bad_request", "not UTF-8")); continue; }
         if (text.endsWith("\r")) text = text.slice(0, -1);
         if (!text.trim()) continue;
-        this.send(await this.handle(text));
+        this.handlingSince = this.now();
+        let reply: string;
+        try { reply = await this.handle(text); } finally { this.handlingSince = null; }
+        this.send(reply);
       }
     } finally {
       this.busy = false;
@@ -89,17 +201,22 @@ export class Conn {
   }
 
   private send(line: string) {
+    if (this.closed) return; // the peer went while it was being answered
     const b = Buffer.from(line + "\n", "utf8");
+    if (!this.out.length) this.outSince = this.now();
     this.out = this.out.length ? Buffer.concat([this.out, b]) : b;
     this.flush();
   }
 
   private flush() {
+    if (this.closed) return;
     while (this.out.length) {
       const n = this.sink.write(this.out);
       if (!(n > 0)) return; // the rest goes on the next drain
       this.out = this.out.subarray(n);
+      this.outSince = this.now(); // progress
     }
+    this.outSince = null;
     if (this.ending) {
       this.ending = false;
       this.sink.end();
@@ -182,19 +299,31 @@ export type Served = { path: string; stop(): void };
  *  anything) or by rename over the claimed dead socket, still the same one. Bun unlinks the name
  *  it bound when it stops: that is the temporary one, long gone, never `path`. stop() removes
  *  `path` only while it is still this socket, then lets go of the lock. */
-export function serve(owner: Owner, handle: (line: string) => Promise<string>, log: (...a: unknown[]) => void): Served {
+export function serve(owner: Owner, handle: (line: string) => Promise<string>, log: (...a: unknown[]) => void, limits: Partial<ServeLimits> = {}): Served {
   const { path } = owner;
+  const lim: ServeLimits = { ...LIMITS, ...limits };
+  type Sock = Parameters<NonNullable<Parameters<typeof Bun.listen<Conn | null>>[0]["socket"]["open"]>>[0];
+  const conns = new Set<Sock>();
   const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Math.random().toString(36).slice(2, 10)}`);
   const old = process.umask(0o177);
-  let server: ReturnType<typeof Bun.listen<Conn>>;
+  let server: ReturnType<typeof Bun.listen<Conn | null>>;
   try {
-    server = Bun.listen<Conn>({
+    server = Bun.listen<Conn | null>({
       unix: tmp,
       socket: {
-        open(s) { s.data = new Conn({ write: (b) => s.write(b), end: () => s.end() }, handle); },
-        data(s, chunk) { s.data.data(chunk); },
-        drain(s) { s.data.drain(); },
-        close(s) { s.data?.close(); },
+        open(s) {
+          if (conns.size >= lim.maxConnections) {
+            s.data = null;
+            s.write(errorLine(null, "overloaded", `this socket serves at most ${lim.maxConnections} connections at once`) + "\n");
+            s.end();
+            return;
+          }
+          conns.add(s);
+          s.data = new Conn({ write: (b) => s.write(b), end: () => s.end(), pause: () => s.pause(), resume: () => s.resume() }, handle, lim);
+        },
+        data(s, chunk) { s.data?.data(chunk); },
+        drain(s) { s.data?.drain(); },
+        close(s) { conns.delete(s); s.data?.close(); },
         error(_s, e) { log(`socket connection error: ${e}`); },
       },
     });
@@ -226,12 +355,26 @@ export function serve(owner: Owner, handle: (line: string) => Promise<string>, l
     owner.release();
     throw e;
   }
+  // close the connections whose work has stalled (Conn.stalled); idle ones stay
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const s of conns) {
+      const why = s.data?.stalled(now);
+      if (!why) continue;
+      log(`closing a connection: ${why}`);
+      conns.delete(s);
+      s.data?.close();
+      s.terminate();
+    }
+  }, lim.sweepMs);
+  sweep.unref?.();
   let stopped = false;
   return {
     path,
     stop() {
       if (stopped) return;
       stopped = true;
+      clearInterval(sweep);
       const cur = lstatOrNull(path);
       if (cur && same(cur, ours)) try { unlinkSync(path); } catch {}
       server.stop(true);
