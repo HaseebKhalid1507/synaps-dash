@@ -125,8 +125,8 @@ Any other top-level key is refused.
 | Request line | 65,536 (64 KiB) | yes |
 | Reply line | 4,194,304 (4 MiB) | yes |
 
-Both are in `info.limits`. Today's largest reply, `telemetry.latency` over all time, is about
-60 KB. `telemetry.session` grows with a session's requests.
+Both are in `info.limits`. synaps-desk's dash client puts today's largest reply, `telemetry.latency`
+over all time, at about 60 KB (its `dash.rs`). `telemetry.session` grows with a session's requests.
 
 ### Versioning
 
