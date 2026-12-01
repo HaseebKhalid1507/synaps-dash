@@ -133,6 +133,186 @@ test("a partial line that passes the limit without a newline is too large as wel
   expect(s.ended).toBe(true);
 });
 
+// ── the backlog: what one connection may hold ─────────────────────────────────────────────
+
+/** `sink` that can also stop and restart reading, as a socket's pause()/resume() do. */
+function psink(room = Infinity) {
+  const s = Object.assign(sink(room), { paused: false, pauses: 0, writes: 0 });
+  const write = s.write;
+  s.write = (b: Uint8Array) => { s.writes++; return write(b); };
+  return Object.assign(s, { pause() { s.paused = true; s.pauses++; }, resume() { s.paused = false; } });
+}
+/** The review's probe: valid telemetry.sessions requests just under the line limit (60,056 bytes). */
+const big = (id: number) => JSON.stringify({ id, method: "telemetry.sessions", params: { q: "x".repeat(60_000) } }) + "\n";
+const LIM = { maxPending: 8, pauseBytes: 128 * 1024, maxPendingBytes: 512 * 1024 };
+const ids = (s: { lines(): any[] }) => s.lines().map((r) => r.id ?? r.error?.code);
+
+test("a writer that takes nothing, a transport that can't pause: valid pipelined requests are held up to the budget, then overloaded and the end", async () => {
+  expect(big(1).length).toBe(60_056 + 1);
+  const s = sink(0);
+  const c = new Conn(s, echo, LIM);
+  let peak = 0;
+  for (let i = 1; i <= 200; i++) {
+    c.data(Buffer.from(big(i)));
+    await tick();
+    const p = c.pending();
+    peak = Math.max(peak, p.bytes);
+    expect(p.requests).toBeLessThanOrEqual(LIM.maxPending);
+  }
+  expect(peak).toBeLessThanOrEqual(LIM.maxPendingBytes + 60_057); // the budget, plus the one read that crossed it
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIM.maxPendingBytes); // nothing kept from after the refusal
+  await settle(c, s, Infinity, 20);
+  const got = ids(s);
+  const n = got.length - 1;
+  expect(got).toEqual([...Array.from({ length: n }, (_, i) => i + 1), "overloaded"]);
+  expect(n).toBeGreaterThan(1);
+  expect(n).toBeLessThan(20);
+  expect(s.lines().at(-1).id).toBeNull();
+  expect(s.ended).toBe(true);
+});
+
+test("a transport that pauses: reading stops at the budget, nothing is refused, and every request is answered in order as the client reads", async () => {
+  const s = psink(0);
+  const c = new Conn(s, echo, LIM);
+  const N = 120;
+  let sent = 0;
+  while (sent < N && !s.paused) { c.data(Buffer.from(big(++sent))); await tick(); } // the kernel delivers only while reading
+  expect(s.paused).toBe(true);
+  expect(sent).toBeLessThan(10);
+  for (let i = 0; i < 20; i++) await tick();
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIM.pauseBytes + 60_057);
+  for (let round = 0; round < 5_000 && s.lines().length < N; round++) {
+    s.room = Infinity;
+    c.drain();
+    await tick();
+    while (!s.paused && sent < N) { c.data(Buffer.from(big(++sent))); await tick(); }
+  }
+  expect(ids(s)).toEqual(Array.from({ length: N }, (_, i) => i + 1));
+  expect(s.ended).toBe(false);
+  expect(s.paused).toBe(false);
+});
+
+test("pipelined small requests: at most the budget's count is split off at once, the rest wait as bytes; all are answered in order", async () => {
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let first = true;
+  const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); }, LIM);
+  c.data(Buffer.from(Array.from({ length: 500 }, (_, i) => req(i + 1)).join("")));
+  await tick();
+  expect(c.pending().requests).toBe(LIM.maxPending);
+  expect(s.paused).toBe(true);
+  release();
+  for (let round = 0; round < 2_000 && s.lines().length < 500; round++) { await tick(); c.drain(); }
+  expect(ids(s)).toEqual(Array.from({ length: 500 }, (_, i) => i + 1));
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+  expect(s.paused).toBe(false);
+});
+
+test("a handler that doesn't answer: reading stops at the budget; when it answers, the rest follow in order", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const s = psink(Infinity);
+  const c = new Conn(s, async (l) => { await gate; return echo(l); }, LIM);
+  let sent = 0;
+  while (sent < 100 && !s.paused) { c.data(Buffer.from(big(++sent))); await tick(); }
+  expect(s.paused).toBe(true);
+  expect(c.pending().bytes).toBeLessThanOrEqual(LIM.pauseBytes + 60_057);
+  expect(s.got.length).toBe(0);
+  release();
+  for (let round = 0; round < 5_000 && s.lines().length < 100; round++) {
+    await tick();
+    c.drain();
+    while (!s.paused && sent < 100) { c.data(Buffer.from(big(++sent))); await tick(); }
+  }
+  expect(ids(s)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+});
+
+test("closed while a request is being answered: its reply is never written, the rest are dropped, nothing is held", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const s = psink(Infinity);
+  const c = new Conn(s, async (l) => { await gate; return echo(l); }, LIM);
+  c.data(Buffer.from(req(1) + req(2) + req(3) + '{"id":4,'));
+  await tick();
+  c.close();
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+  release();
+  await settle(c, s, Infinity, 20);
+  c.data(Buffer.from(req(5)));
+  await settle(c, s, Infinity, 5);
+  expect([s.writes, s.got.length, s.ended]).toEqual([0, 0, false]);
+});
+
+test("stalled work is named after stallMs without progress: a line left unfinished, a reply not taken, a request not answered; an idle connection never", async () => {
+  let now = 0;
+  const clock = () => now;
+  const lim = { ...LIM, stallMs: 1_000 };
+  // idle, before and after answering: never stalled
+  const idle = new Conn(psink(), echo, lim, clock);
+  now = 50_000;
+  expect(idle.stalled(now)).toBeNull();
+  idle.data(Buffer.from(req(1)));
+  await settle(idle, psink(), Infinity, 3);
+  now = 100_000;
+  expect(idle.stalled(now)).toBeNull();
+
+  // an unfinished line: its clock starts at its first byte, more bytes of it don't reset it
+  now = 0;
+  const part = new Conn(psink(), echo, lim, clock);
+  part.data(Buffer.from('{"id":1,'));
+  now = 900;
+  part.data(Buffer.from('"method"'));
+  expect(part.stalled(999)).toBeNull();
+  expect(part.stalled(1_000)).toMatch(/unfinished/);
+  part.data(Buffer.from(':"info"}\n'));
+  await tick();
+  expect(part.stalled(1_000_000)).toBeNull();
+
+  // a reply the client doesn't take; any byte taken is progress
+  now = 0;
+  const rs = psink(0);
+  const reply = new Conn(rs, echo, lim, clock);
+  reply.data(Buffer.from(req(1)));
+  for (let i = 0; i < 5; i++) await tick();
+  now = 999;
+  expect(reply.stalled(now)).toBeNull();
+  rs.room = 3;
+  reply.drain();
+  now = 1_500;
+  expect(reply.stalled(now)).toBeNull(); // 3 bytes taken at 999
+  now = 1_999;
+  expect(reply.stalled(now)).toMatch(/reply/);
+
+  // a request not answered
+  now = 0;
+  const held = new Conn(psink(), () => new Promise<string>(() => {}), lim, clock);
+  held.data(Buffer.from(req(1)));
+  await tick();
+  now = 1_000;
+  expect(held.stalled(now)).toMatch(/answered/);
+  held.close();
+  expect(held.stalled(now)).toBeNull();
+});
+
+test("an unfinished line's clock doesn't run while reading is paused: the client couldn't send the rest", async () => {
+  let now = 0;
+  const s = psink(0);
+  const c = new Conn(s, echo, { ...LIM, stallMs: 1_000 }, () => now);
+  const b = Buffer.from(big(1) + big(2) + big(3) + big(4));
+  c.data(b.subarray(0, b.length - 10)); // cut inside request 4
+  await tick();
+  expect(s.paused).toBe(true);
+  now = 5_000;
+  expect(c.stalled(now)).toMatch(/reply/); // the reply waiting is the stall, not the line
+  s.room = Infinity;
+  c.drain();
+  for (let i = 0; i < 20; i++) { await tick(); c.drain(); }
+  expect(s.paused).toBe(false);
+  expect(c.stalled(5_999)).toBeNull(); // the line's clock restarted when reading did
+  expect(c.stalled(6_000)).toMatch(/unfinished/);
+});
+
 // ── dispatch ─────────────────────────────────────────────────────────────────────────────
 
 const deps = (over: Partial<Deps> = {}): Deps => ({
