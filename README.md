@@ -336,8 +336,10 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
 - **Days:** local (America/New_York).
 
 **How it ingests:**
-- **The loop:** ingest runs every 5 s in a worker thread, so the extension never waits on it,
-  and a watchdog replaces the worker if it goes quiet.
+- **The loop:** ingest runs every 5 s in a worker process (`telemetry/worker.ts`, started by
+  the extension, over IPC), so the extension never waits on it. A watchdog kills and replaces
+  the worker if it goes quiet; whichever way a worker ends, the kernel closes everything it
+  had open. If the extension goes, its worker sees the channel close and exits.
 - **Logs:** each log is tailed from a saved byte offset per (file, inode). Synaps rotates by
   rename, so a rotated generation is finished from where it left off and the fresh file is
   read from 0. A file is open only while a pass reads it.

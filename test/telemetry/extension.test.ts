@@ -1,4 +1,4 @@
-// The extension wiring: config → store → worker-thread ingest → queries, off the main thread.
+// The extension wiring: config → store → ingest in a worker process → queries, off the main thread.
 import { test, expect } from "bun:test";
 import { writeFileSync, readFileSync, readdirSync, readlinkSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -60,11 +60,12 @@ test(`a 60K-row backfill runs in the worker: main-thread tick gaps stay < ${TICK
   }
 }, SLOW);
 
+/** A fake worker script: the worker is a subprocess (IPC: process.on("message"), process.send). */
 const fake = (dir: string, name: string, body: string) => { const p = join(dir, name); writeFileSync(p, body); return p; };
 
 test("watchdog: a worker that stops beating is replaced", async () => {
   const sb = sandbox();
-  const url = fake(sb.dir, "silent.ts", `self.onmessage = () => { /* never posts: wedged */ };`);
+  const url = fake(sb.dir, "silent.ts", `process.on("message", () => { /* never sends: wedged */ });`);
   const logs: string[] = [];
   const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: url, staleMs: 150, restartBaseMs: 20 }, (...a) => logs.push(a.join(" ")));
   try {
@@ -77,9 +78,9 @@ test("watchdog: a worker that stops beating is replaced", async () => {
 
 test("crash → restart with backoff; a successful pass resets the backoff", async () => {
   const sb = sandbox();
-  const crash = fake(sb.dir, "crash.ts", `self.onmessage = () => { setTimeout(() => { throw new Error("boom"); }, 5); };`);
+  const crash = fake(sb.dir, "crash.ts", `process.on("message", () => { setTimeout(() => { throw new Error("boom"); }, 5); });`);
   const t1 = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: crash, restartBaseMs: 10 }, () => {});
-  const healthy = fake(sb.dir, "passcrash.ts", `self.onmessage = () => { postMessage({ type: "pass", stats: { ms: 1, errors: 0 } }); setTimeout(() => { throw new Error("boom"); }, 5); };`);
+  const healthy = fake(sb.dir, "passcrash.ts", `process.on("message", () => { process.send({ type: "pass", stats: { ms: 1, errors: 0 } }); setTimeout(() => { throw new Error("boom"); }, 5); });`);
   const t2 = startTelemetry({ enabled: true, dbPath: join(sb.dir, "t2.db"), host: "x", sources: "", includeLocal: false, workerUrl: healthy, restartBaseMs: 10 }, () => {});
   try {
     const deadline = Date.now() + 120_000;
@@ -91,7 +92,7 @@ test("crash → restart with backoff; a successful pass resets the backoff", asy
   } finally { t1.stop(); t2.stop(); sb.done(); }
 }, SLOW);
 
-test("worker-thread ingest of the fixtures; releases come from meta, not a spawn on this thread", async () => {
+test("the worker's ingest of the fixtures; releases come from meta, not a spawn on this thread", async () => {
   const sb = sandbox();
   const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "bella", sources: `bella=${sb.bella},jade=${sb.jade}`, includeLocal: false, intervalMs: 50, releasesRepo: join(sb.dir, "no-repo") }, () => {});
   try {
@@ -230,4 +231,32 @@ test("at a low descriptor limit (256), more logs than it (2 roots, 100 rotated g
   } finally {
     sb.done();
   }
+}, SLOW);
+
+test("the extension killed outright (SIGKILL, nothing runs): its worker sees the channel close and exits", async () => {
+  const sb = sandbox();
+  const child = join(sb.dir, "host.ts");
+  writeFileSync(child, `
+    const fs = require("node:fs");
+    const [tree, dir, bella] = process.argv.slice(2);
+    const { startTelemetry } = await import(tree + "/telemetry/extension.ts");
+    const t = startTelemetry({ enabled: true, dbPath: dir + "/t.db", host: "bella", sources: "bella=" + bella, includeLocal: false, intervalMs: 50 }, () => {});
+    const mine = () => fs.readdirSync("/proc").filter((d) => /^\\d+$/.test(d)).filter((pid) => {
+      try { const st = fs.readFileSync("/proc/" + pid + "/stat", "utf8"); return Number(st.slice(st.lastIndexOf(")") + 2).split(" ")[1]) === process.pid; } catch { return false; }
+    });
+    while (!(t.query.health({}).ingest.rows.requests > 0 && mine().length)) await Bun.sleep(20);
+    console.log(JSON.stringify({ worker: Number(mine()[0]) }));
+    await Bun.sleep(600_000);
+  `);
+  const p = Bun.spawn([process.execPath, child, join(import.meta.dir, "..", ".."), sb.dir, sb.bella], { stdout: "pipe", stderr: "inherit" });
+  const reader = p.stdout.getReader();
+  let text = "";
+  while (!text.includes("\n")) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); }
+  const { worker } = JSON.parse(text);
+  const alive = () => { try { return !readFileSync(`/proc/${worker}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
+  expect(alive()).toBe(true);
+  p.kill("SIGKILL");
+  await p.exited;
+  expect(await until(() => !alive(), 15_000)).toBe(true);
+  sb.done();
 }, SLOW);
