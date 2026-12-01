@@ -40,9 +40,13 @@
 // back past a birth time can, in principle, let a reused inode be born at the
 // same nanosecond as its old file.
 //
-// A file or directory that can't be opened or listed (EACCES, EMFILE, EIO…) is
-// an error: counted, last_error set, and its source's states aren't aged that
-// pass. Only symlinks, FIFOs, sockets and devices are skipped (and counted).
+// Only ENOENT says a file or directory isn't there. Any other failure to look
+// it up, list, open, stat or read it (EACCES, ENOTDIR, EMFILE, EIO…) is an
+// error: counted, last_error set, and its source's states aren't aged that
+// pass (a file whose status can't be read isn't even known as seen). A root
+// given by path has its layout looked at again on every pass: one that can't
+// be looked into is an error, never taken for the other layout. Only symlinks,
+// FIFOs, sockets and devices are skipped (and counted).
 //
 // Lost bytes (meta lost_bytes, a lower bound): what we had seen but not read of
 // a generation that is gone, either when its inode turns up holding another
@@ -59,7 +63,7 @@
 // and table counts in meta.
 
 import type { Database } from "bun:sqlite";
-import { openSync, readSync, closeSync, readdirSync, existsSync, fstatSync, lstatSync, constants, type BigIntStats } from "node:fs";
+import { openSync, readSync, closeSync, readdirSync, existsSync, fstatSync, lstatSync, statSync, constants, type BigIntStats } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { createHash, type Hash } from "node:crypto";
@@ -69,17 +73,37 @@ import { dayOf } from "./tz.ts";
 import { metaGet, metaSet } from "./schema.ts";
 import { rebuildRollupDays } from "./rollup.ts";
 
-export type HostRoot = { host: string; root: string; cacheDir: string; sessionsDir: string; subagentsDir: string; logsDir: string };
+/** `auto`: a root given by path (resolveRoot), its layout looked at again on every pass. */
+export type HostRoot = { host: string; root: string; cacheDir: string; sessionsDir: string; subagentsDir: string; logsDir: string; auto?: boolean };
 
-/** A source root is either a home dir (~/.cache/synaps + ~/.synaps-cli) or a
- *  snapshot dir laid out as {cache/, sessions/, subagent-history/, logs/}. */
+/** Is there anything at `p`? Only ENOENT is no: any other failure (EACCES on a directory above
+ *  it…) can't tell, and is thrown. */
+function there(p: string): boolean {
+  try { statSync(p); return true; } catch (e) {
+    if (gone(e)) return false;
+    throw e;
+  }
+}
+
+/** Is `root` a home dir (~/.cache/synaps + ~/.synaps-cli), not a snapshot dir laid out as
+ *  {cache/, sessions/, subagent-history/, logs/}? Throws if it can't be told. */
+const isHome = (root: string) => there(join(root, ".synaps-cli")) || there(join(root, ".cache", "synaps"));
+
+function laidOut(host: string, root: string, home: boolean): HostRoot {
+  if (home) {
+    const base = join(root, ".synaps-cli");
+    return { host, root, cacheDir: join(root, ".cache", "synaps"), sessionsDir: join(base, "sessions"), subagentsDir: join(base, "subagent-history"), logsDir: base, auto: true };
+  }
+  return { host, root, cacheDir: join(root, "cache"), sessionsDir: join(root, "sessions"), subagentsDir: join(root, "subagent-history"), logsDir: join(root, "logs"), auto: true };
+}
+
+/** A source root by path. Its layout is looked at again on every pass (ingestOnce): a root that
+ *  can't be looked into then is an error on that pass, never taken for the other layout. */
 export function resolveRoot(host: string, root: string): HostRoot {
   root = root.replace(/^~(?=$|\/)/, homedir());
-  if (existsSync(join(root, ".synaps-cli")) || existsSync(join(root, ".cache", "synaps"))) {
-    const base = join(root, ".synaps-cli");
-    return { host, root, cacheDir: join(root, ".cache", "synaps"), sessionsDir: join(base, "sessions"), subagentsDir: join(base, "subagent-history"), logsDir: base };
-  }
-  return { host, root, cacheDir: join(root, "cache"), sessionsDir: join(root, "sessions"), subagentsDir: join(root, "subagent-history"), logsDir: join(root, "logs") };
+  let home = false;
+  try { home = isHome(root); } catch {} // can't be told now: a first guess
+  return laidOut(host, root, home);
 }
 
 /** The running machine, profile-aware like main.ts sessionsDir() and Synaps' own paths:
@@ -133,7 +157,8 @@ export function openRegular(path: string): number | null {
   closeQuietly(fd);
   return null;
 }
-const gone = (e: unknown) => (e as any)?.code === "ENOENT" || (e as any)?.code === "ENOTDIR";
+/** Not there: only ENOENT says so. Anything else (EACCES, ENOTDIR, EIO…) is an error. */
+const gone = (e: unknown) => (e as any)?.code === "ENOENT";
 
 /** readdir, but a directory that isn't there is empty, and any other failure is the caller's error. */
 function listDir(ctx: Ctx, dir: string, what: string): string[] | null {
@@ -222,10 +247,9 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
   const live = new Set<number>();
   let complete = files !== null; // every file looked at: only then are unseen states aged
   for (const path of files ?? []) {
-    if (!existsSync(path)) continue;
     let fd: number | null;
     try { fd = openRegular(path); } catch (e) {
-      if (!gone(e)) { ctx.onError(`${kind} ${path}`, e); complete = false; } // gone: rotated away meanwhile
+      if (!gone(e)) { ctx.onError(`${kind} ${path}`, e); complete = false; } // ENOENT: no such file now (none yet, or rotated away meanwhile)
       continue;
     }
     if (fd === null) { ctx.skipped++; continue; } // symlink, FIFO, socket, device
@@ -301,7 +325,8 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
       }
       commit();
     } catch (e) {
-      ctx.onError(`${kind} ${path}`, e); // it was seen (live): the others are aged as usual
+      ctx.onError(`${kind} ${path}`, e);
+      complete = false; // maybe before it was known as seen (its status): nothing is aged
     } finally {
       closeQuietly(fd);
     }
@@ -675,7 +700,11 @@ export function ingestOnce(db: Database, roots: HostRoot[], opts: IngestOpts = {
     dirtyDays: new Set(), dirtyLegacy: new Set(), sessionsDirty: false, skipped: 0,
     births: opts.births ?? true, settleNs: BigInt(Math.round(opts.settleMs ?? SETTLE_MS)) * 1_000_000n,
   };
-  for (const r of roots) {
+  for (const given of roots) {
+    let r = given;
+    if (given.auto) {
+      try { r = laidOut(given.host, given.root, isHome(given.root)); } catch (e) { ctx.onError(`${given.host} root ${given.root}`, e); continue; } // nothing read, nothing aged
+    }
     for (const [name, fn] of [["jsonl", () => ingestJsonl(ctx, r)], ["legacy", () => ingestLegacy(ctx, r)], ["sessions", () => ingestSessions(ctx, r, deadline)], ["workers", () => ingestWorkers(ctx, r, deadline)]] as const) {
       const before = st.requests + st.traces + st.legacy + st.sessions + st.workers;
       try { fn(); } catch (e) { ctx.onError(`${r.host} ${name}`, e); }

@@ -362,12 +362,27 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
 
   Otherwise the file is read again from 0, and since every insert is idempotent, that costs
   time, never a record. What was seen but not read of a generation that is gone is counted
-  (`lost_bytes`, a lower bound). A log rewritten in place (truncated and written again on the
-  same inode) is caught only if it's then shorter than the offset, as with `tail -F`; Synaps
-  only appends to a log, and rotates it by rename.
-- **Errors:** a file or directory ingest can't open or list (`EACCES`, `EMFILE`, `EIO`…) is
-  an error, not a skipped file: it's counted, `last_error` says why, and it's tried again on
-  the next pass. Only symlinks, FIFOs, sockets and devices are skipped (`skipped_files`).
+  (`lost_bytes`, a lower bound).
+
+  **What this assumes:** logs are only appended to and rotated by rename, as Synaps does.
+  Outside that, a proof can pass for a file that has changed:
+  - a log rewritten in place on the same inode (truncated and written again, or overwritten by
+    `cp`/`rsync` modes that write into an existing file) is caught only if it's then shorter
+    than the offset, as with `tail -F`;
+  - a wall clock stepped back past a birth time can, in principle, let a reused inode be born
+    at the same nanosecond as the file it replaces;
+  - a restore that brings back inodes with their old birth time or status (a snapshot or raw
+    image, or a filesystem that sets them as it likes) can match an old offset.
+
+  After such a restore, deleting the saved offsets (the rows of `ingest_state`, never the
+  store) makes every log be read again from 0: that costs time, never a record.
+- **Errors:** only `ENOENT` says a file or directory isn't there. Any other failure to look it
+  up, list, open, stat or read it (`EACCES`, `ENOTDIR`, `EMFILE`, `EIO`…) is an error, not a
+  skipped or a missing file: it's counted, `last_error` says why, no saved offset of that log
+  ages out on that pass, and it's tried again on the next one. A source root's layout (a home
+  dir or a snapshot dir) is looked at again on every pass, so a root that can't be looked into
+  is an error, never taken for the other layout. Only symlinks, FIFOs, sockets and devices are
+  skipped (`skipped_files`).
 - **Rollups:** the worker keeps daily rollups, so queries read a row per day, not a row per
   request.
 - **Errors:** they're counted in `telemetry.health` and never take the extension down.
