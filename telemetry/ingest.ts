@@ -3,15 +3,28 @@
 // close. Symlinks, FIFOs, sockets and devices are skipped (and counted).
 //
 // Streamed sources (api-log, request-trace, synaps.log.*) keep a byte offset per
-// (logical source, inode), plus the file's first 64 bytes as a fingerprint.
-// Synaps rotates by rename (X → X.1, fresh X), so the old inode shows up as
-// X.1: we finish it from its saved offset, then start the new X at 0. A file
-// smaller than its offset, or whose head changed, was truncated/replaced →
-// restart at 0. Only complete lines are consumed. An inode's state is dropped
-// only after it has been absent for 2 passes (a rotation landing mid-pass must
-// not cost a re-read); if it vanishes with unread bytes, they're counted in
-// meta lost_bytes. Inserts are INSERT OR IGNORE on natural keys, so re-reading
-// anything is harmless (idempotent).
+// (logical source, inode). Synaps rotates by rename (X → X.1, fresh X), so the
+// old inode shows up as X.1: we finish it from its saved offset, then start the
+// new X at 0. Only complete lines are consumed.
+//
+// An inode is not a generation: ext4 gives a freed inode straight to the next
+// file created, so after a rotation the fresh X can sit on the inode of the
+// generation just dropped. Nor is a head: trace records of one runtime session
+// share their first 64 bytes. So a saved offset is used only when the file
+// proves it is the generation the offset was saved for: the same first 64 bytes,
+// at least `offset` bytes, and the 4 KiB before `offset` hashing to the saved
+// `tail`. A log only grows, so its own generation always passes; another one
+// matching in both places would need byte-identical records at the same offsets.
+// Otherwise the file is read from 0. Inserts are INSERT OR IGNORE on natural
+// keys, so reading anything again is harmless (idempotent): when continuity
+// can't be proved, we pay a re-read, never a skipped record. A state saved
+// before tails existed (tail NULL) proves nothing either: read from 0 once.
+//
+// Lost bytes (meta lost_bytes, a lower bound): what we had seen but not read of
+// a generation that is gone, either when its inode turns up holding another
+// generation (or the file was cut below its offset), or when it has been absent
+// for 2 passes and its state is dropped (absent once is kept: a rotation landing
+// mid-pass must not cost a re-read).
 //
 // Whole-file sources (sessions/*.json, subagent-history/*/sa_N.json) are
 // re-read only when mtime or size change, and only a bounded head is parsed;
@@ -25,6 +38,7 @@ import type { Database } from "bun:sqlite";
 import { openSync, readSync, closeSync, readdirSync, existsSync, fstatSync, lstatSync, constants } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { parseLine, parseApiLog, parseTrace, parseLegacy, parseSession, parseWorkerHead, archiveRefs, type RequestRow, type TraceRow } from "./parse.ts";
 import { cacheSavings, cacheNetSavings } from "./pricing.ts";
 import { dayOf } from "./tz.ts";
@@ -68,6 +82,8 @@ export type IngestStats = { ms: number; requests: number; traces: number; legacy
 export type IngestOpts = { budgetMs?: number; chunk?: number; headBytes?: number; onProgress?: () => void };
 
 const HEAD = 64;
+/** The window before a saved offset whose hash proves continuity (see the header). */
+const TAIL = 4096;
 const LEGACY_MARK = Buffer.from("Token Usage:");
 const ARCHIVE_MARK = Buffer.from("subagent-history/");
 const RO = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -98,9 +114,9 @@ function prepare(db: Database) {
       $headers_ms,$first_byte_ms,$first_event_ms,$stream_end_ms,$retries,$losses,$http_status,$stop)`),
     reqDay: db.prepare(`SELECT day FROM requests WHERE request_id = ?`),
     legacy: db.prepare(`INSERT OR IGNORE INTO legacy_usage VALUES (?,?,?,?,?,?,?,?,?)`),
-    stateGet: db.prepare(`SELECT offset, head FROM ingest_state WHERE source = ? AND inode = ?`),
-    statePut: db.prepare(`INSERT INTO ingest_state VALUES (?,?,?,?,?,?,?,?,?,0)
-      ON CONFLICT(source, inode) DO UPDATE SET path=excluded.path, size=excluded.size, offset=excluded.offset, head=excluded.head, updated_at=excluded.updated_at, missing=0`),
+    stateGet: db.prepare(`SELECT offset, size, head, tail FROM ingest_state WHERE source = ? AND inode = ?`),
+    statePut: db.prepare(`INSERT INTO ingest_state (source, inode, host, kind, path, size, offset, head, updated_at, missing, tail) VALUES (?,?,?,?,?,?,?,?,?,0,?)
+      ON CONFLICT(source, inode) DO UPDATE SET path=excluded.path, size=excluded.size, offset=excluded.offset, head=excluded.head, updated_at=excluded.updated_at, missing=0, tail=excluded.tail`),
     fileGet: db.prepare(`SELECT mtime, size FROM file_state WHERE path = ?`),
     filePut: db.prepare(`INSERT INTO file_state VALUES (?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, status=excluded.status`),
     copy: db.prepare(`INSERT INTO session_copies VALUES ($host,$id,$path,$mtime,$title,$title_raw,$model,$created,$updated,$input,$output,$cache_read,$cache_write,$cost,$message_count)
@@ -112,6 +128,19 @@ function prepare(db: Database) {
     link: db.prepare(`INSERT OR IGNORE INTO worker_links VALUES (?,?,?,?)`),
     worker: db.prepare(`INSERT INTO workers VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(host, proc, handle) DO UPDATE SET agent=excluded.agent, model=excluded.model, status=excluded.status, mtime=excluded.mtime, path=excluded.path`),
   };
+}
+
+/** The hash of the TAIL bytes before `offset` (fewer at the start of a file). */
+function tailOf(fd: number, offset: number): string {
+  const n = Math.min(TAIL, offset);
+  const b = Buffer.allocUnsafe(n);
+  let got = 0;
+  while (got < n) {
+    const r = readSync(fd, b, got, n - got, offset - n + got);
+    if (r <= 0) break;
+    got += r;
+  }
+  return createHash("sha256").update(b.subarray(0, got)).digest("hex");
 }
 
 const bind = (o: Record<string, unknown>) => {
@@ -135,20 +164,22 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
       const hb = Buffer.alloc(Math.min(HEAD, size));
       if (hb.length) readSync(fd, hb, 0, hb.length, 0);
       const head = hb.toString("base64");
-      const prev = stmts.stateGet.get(source, inode) as { offset: number; head: string } | null;
+      const prev = stmts.stateGet.get(source, inode) as { offset: number; size: number; head: string; tail: string | null } | null;
       let offset = 0;
       if (prev) {
         const ph = Buffer.from(prev.head, "base64");
-        const sameHead = ph.length <= hb.length && hb.subarray(0, ph.length).equals(ph);
-        offset = sameHead && size >= prev.offset ? prev.offset : 0; // else truncated / replaced
+        const fits = ph.length <= hb.length && hb.subarray(0, ph.length).equals(ph) && size >= prev.offset;
+        if (fits && prev.tail !== null && tailOf(fd, prev.offset) === prev.tail) offset = prev.offset; // proved: continue
+        else if (fits && prev.tail === null) offset = 0; // saved before tails: unproved, read again (nothing lost)
+        else ctx.st.lost_bytes += Math.max(0, prev.size - prev.offset); // another generation on this inode, or cut
       }
       if (offset === size) {
-        stmts.statePut.run(source, inode, host, kind, path, size, offset, head, Date.now());
+        stmts.statePut.run(source, inode, host, kind, path, size, offset, head, Date.now(), tailOf(fd, offset));
         continue;
       }
       let pos = offset, consumed = offset, carry: Buffer = Buffer.alloc(0), pending = 0;
       const b = Buffer.allocUnsafe(Math.min(ctx.chunk, size - offset)); // one read buffer per file
-      const commit = () => db.transaction(() => { flush(); stmts.statePut.run(source, inode, host, kind, path, size, consumed, head, Date.now()); })();
+      const commit = () => db.transaction(() => { flush(); stmts.statePut.run(source, inode, host, kind, path, size, consumed, head, Date.now(), tailOf(fd, consumed)); })();
       while (pos < size) {
         const n = Math.min(b.length, size - pos);
         const got = readSync(fd, b, 0, n, pos);
