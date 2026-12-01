@@ -4,7 +4,7 @@
 // The protocol is specified in README.md ("The socket"); the telemetry result shapes in
 // docs/telemetry-api.md.
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
-import { writeFileSync, readFileSync, statSync, existsSync, mkdirSync, readdirSync, lstatSync } from "node:fs";
+import { writeFileSync, readFileSync, statSync, existsSync, mkdirSync, readdirSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "../../telemetry/schema.ts";
 import { TelemetryQuery } from "../../telemetry/query.ts";
@@ -416,6 +416,21 @@ describe("the socket's name, life and neighbours", () => {
       expect(existsSync(a.sock)).toBe(true);
       expect((await rpc(a.sock, "info")).result.daemon.pid).toBe(a.daemonPid);
     } finally { await a.stop(); h.done(); }
+  }, SLOW);
+
+  test("an instance that ends leaves a listener that took its path since alone", async () => {
+    const h = home();
+    const a = await startExtension(h, { config: { telemetry: "off" } });
+    let b: ReturnType<typeof Bun.listen> | null = null;
+    try {
+      unlinkSync(a.sock);
+      b = Bun.listen({ unix: a.sock, socket: { data(s) { s.write("stranger\n"); } } });
+      await a.stop();
+      expect(a.out).toContain("EXIT 0");
+      expect(lstatSync(a.sock).isSocket()).toBe(true);
+      const r = await exchange(a.sock, ['{"id":1,"method":"info"}\n'], 1, 5_000);
+      expect(r.lines).toEqual(["stranger"]);
+    } finally { b?.stop(true); await a.stop(); h.done(); }
   }, SLOW);
 
   test("a file at the socket's path that isn't a socket is left alone, and nothing is served", async () => {
