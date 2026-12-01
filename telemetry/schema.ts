@@ -183,11 +183,11 @@ const MIGRATIONS: string[] = [
   `
   CREATE INDEX IF NOT EXISTS requests_unlinked ON requests(host, ts) WHERE runtime_session_id IS NULL;
   `,
-  // v4 (additive): the hash of the 4 KiB before a stream's offset, with the head the proof that
+  // v4 (additive): the SHA-256 of the bytes a stream's offset covers, [0, offset): the proof that
   // a file is the generation its offset was saved for (ingest.ts). Rows from before it have
   // NULL: unproved, so the next pass reads those files again from 0 (INSERT OR IGNORE).
   `
-  ALTER TABLE ingest_state ADD COLUMN tail TEXT;
+  ALTER TABLE ingest_state ADD COLUMN prefix TEXT;
   `,
 ];
 

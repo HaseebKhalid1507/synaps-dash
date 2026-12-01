@@ -9,16 +9,24 @@
 //
 // An inode is not a generation: ext4 gives a freed inode straight to the next
 // file created, so after a rotation the fresh X can sit on the inode of the
-// generation just dropped. Nor is a head: trace records of one runtime session
-// share their first 64 bytes. So a saved offset is used only when the file
-// proves it is the generation the offset was saved for: the same first 64 bytes,
-// at least `offset` bytes, and the 4 KiB before `offset` hashing to the saved
-// `tail`. A log only grows, so its own generation always passes; another one
-// matching in both places would need byte-identical records at the same offsets.
+// generation just dropped, with the same first bytes, the same size, even the
+// same last records (no sample of a file tells two generations apart). So a
+// saved offset is used only when it is proved to be this file's:
+//  - between passes of one worker, by holding the file open (Tails): a file
+//    held open is never freed, so its inode can't be given to another file,
+//    and finding that inode on the same device again is finding the same file;
+//  - otherwise (a new worker or process, or a pass without Tails), by content:
+//    `prefix` is the SHA-256 of every byte the offset covers, [0, offset), and
+//    the file's first `offset` bytes must hash to it. A generation that differs
+//    anywhere in them doesn't (short of a SHA-256 collision). That reads each
+//    tracked file once per worker; held files then cost only their new bytes.
 // Otherwise the file is read from 0. Inserts are INSERT OR IGNORE on natural
 // keys, so reading anything again is harmless (idempotent): when continuity
 // can't be proved, we pay a re-read, never a skipped record. A state saved
-// before tails existed (tail NULL) proves nothing either: read from 0 once.
+// before prefixes existed (prefix NULL) proves nothing: read from 0 once.
+// Not seen: a log rewritten in place (its inode truncated and written again)
+// is caught only if it is then shorter than the offset, as with `tail -F`.
+// Synaps only appends to a log, and rotates it by rename.
 //
 // Lost bytes (meta lost_bytes, a lower bound): what we had seen but not read of
 // a generation that is gone, either when its inode turns up holding another
@@ -38,7 +46,7 @@ import type { Database } from "bun:sqlite";
 import { openSync, readSync, closeSync, readdirSync, existsSync, fstatSync, lstatSync, constants } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { parseLine, parseApiLog, parseTrace, parseLegacy, parseSession, parseWorkerHead, archiveRefs, type RequestRow, type TraceRow } from "./parse.ts";
 import { cacheSavings, cacheNetSavings } from "./pricing.ts";
 import { dayOf } from "./tz.ts";
@@ -78,12 +86,11 @@ export function parseSources(spec: string | null | undefined): HostRoot[] {
   return out;
 }
 
-export type IngestStats = { ms: number; requests: number; traces: number; legacy: number; sessions: number; workers: number; bad_lines: number; errors: number; lost_bytes: number; pruned: number };
-export type IngestOpts = { budgetMs?: number; chunk?: number; headBytes?: number; onProgress?: () => void };
+/** verify_bytes: bytes read again to prove saved offsets by content (a worker's first pass; see the header). */
+export type IngestStats = { ms: number; requests: number; traces: number; legacy: number; sessions: number; workers: number; bad_lines: number; errors: number; lost_bytes: number; pruned: number; verify_bytes: number };
+export type IngestOpts = { budgetMs?: number; chunk?: number; headBytes?: number; onProgress?: () => void; tails?: Tails };
 
 const HEAD = 64;
-/** The window before a saved offset whose hash proves continuity (see the header). */
-const TAIL = 4096;
 const LEGACY_MARK = Buffer.from("Token Usage:");
 const ARCHIVE_MARK = Buffer.from("subagent-history/");
 const RO = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -97,8 +104,47 @@ export function openRegular(path: string): number | null {
   return null;
 }
 
+/** A generation held open between passes, with the hash of its first `offset` bytes. */
+type Held = { fd: number; dev: number; offset: number; prefix: string; hash: Hash };
+
+/** The streamed generations ingest holds open between passes, so that no other file can be given
+ *  their inodes (see the header). A worker keeps one for its life; ingestOnce without one opens
+ *  and closes its own. A generation is let go when its state is dropped, or after a pass that
+ *  didn't look at it (its source gone from the pass); close() lets go of all. */
+export class Tails {
+  private held = new Map<string, Held>();
+  private seen = new Set<string>();
+  private key = (source: string, inode: number) => `${source}\n${inode}`;
+  get(source: string, inode: number): Held | undefined { return this.held.get(this.key(source, inode)); }
+  /** Hold `h` (a held fd it replaces is closed); it counts as looked at this pass. */
+  set(source: string, inode: number, h: Held) {
+    const k = this.key(source, inode), old = this.held.get(k);
+    if (old && old.fd !== h.fd) closeQuietly(old.fd);
+    this.held.set(k, h);
+    this.seen.add(k);
+  }
+  /** Looked at this pass, though not read (a generation briefly unseen): keep holding it. */
+  keep(source: string, inode: number) { if (this.held.has(this.key(source, inode))) this.seen.add(this.key(source, inode)); }
+  drop(source: string, inode: number) {
+    const k = this.key(source, inode), h = this.held.get(k);
+    if (h) { this.held.delete(k); closeQuietly(h.fd); }
+  }
+  /** After a pass: let go of what it didn't look at. */
+  sweep() {
+    for (const [k, h] of this.held) if (!this.seen.has(k)) { this.held.delete(k); closeQuietly(h.fd); }
+    this.seen.clear();
+  }
+  get size() { return this.held.size; }
+  close() {
+    for (const h of this.held.values()) closeQuietly(h.fd);
+    this.held.clear();
+    this.seen.clear();
+  }
+}
+const closeQuietly = (fd: number) => { try { closeSync(fd); } catch {} };
+
 type Ctx = {
-  db: Database; st: IngestStats; stmts: ReturnType<typeof prepare>; chunk: number; headBytes: number;
+  db: Database; st: IngestStats; stmts: ReturnType<typeof prepare>; chunk: number; headBytes: number; tails: Tails;
   onError: (where: string, e: unknown) => void; progress: () => void;
   dirtyDays: Set<string>; dirtyLegacy: Set<string>; sessionsDirty: boolean; skipped: number;
 };
@@ -114,9 +160,9 @@ function prepare(db: Database) {
       $headers_ms,$first_byte_ms,$first_event_ms,$stream_end_ms,$retries,$losses,$http_status,$stop)`),
     reqDay: db.prepare(`SELECT day FROM requests WHERE request_id = ?`),
     legacy: db.prepare(`INSERT OR IGNORE INTO legacy_usage VALUES (?,?,?,?,?,?,?,?,?)`),
-    stateGet: db.prepare(`SELECT offset, size, head, tail FROM ingest_state WHERE source = ? AND inode = ?`),
-    statePut: db.prepare(`INSERT INTO ingest_state (source, inode, host, kind, path, size, offset, head, updated_at, missing, tail) VALUES (?,?,?,?,?,?,?,?,?,0,?)
-      ON CONFLICT(source, inode) DO UPDATE SET path=excluded.path, size=excluded.size, offset=excluded.offset, head=excluded.head, updated_at=excluded.updated_at, missing=0, tail=excluded.tail`),
+    stateGet: db.prepare(`SELECT offset, size, head, prefix FROM ingest_state WHERE source = ? AND inode = ?`),
+    statePut: db.prepare(`INSERT INTO ingest_state (source, inode, host, kind, path, size, offset, head, updated_at, missing, prefix) VALUES (?,?,?,?,?,?,?,?,?,0,?)
+      ON CONFLICT(source, inode) DO UPDATE SET path=excluded.path, size=excluded.size, offset=excluded.offset, head=excluded.head, updated_at=excluded.updated_at, missing=0, prefix=excluded.prefix`),
     fileGet: db.prepare(`SELECT mtime, size FROM file_state WHERE path = ?`),
     filePut: db.prepare(`INSERT INTO file_state VALUES (?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, status=excluded.status`),
     copy: db.prepare(`INSERT INTO session_copies VALUES ($host,$id,$path,$mtime,$title,$title_raw,$model,$created,$updated,$input,$output,$cache_read,$cache_write,$cost,$message_count)
@@ -130,17 +176,17 @@ function prepare(db: Database) {
   };
 }
 
-/** The hash of the TAIL bytes before `offset` (fewer at the start of a file). */
-function tailOf(fd: number, offset: number): string {
-  const n = Math.min(TAIL, offset);
-  const b = Buffer.allocUnsafe(n);
-  let got = 0;
-  while (got < n) {
-    const r = readSync(fd, b, got, n - got, offset - n + got);
+/** The SHA-256 state after the first `n` bytes of `fd` (fewer if the file is shorter). */
+function hashPrefix(fd: number, n: number, chunk: number): Hash {
+  const h = createHash("sha256");
+  const b = Buffer.allocUnsafe(Math.max(1, Math.min(chunk, n)));
+  for (let at = 0; at < n; ) {
+    const r = readSync(fd, b, 0, Math.min(b.length, n - at), at);
     if (r <= 0) break;
-    got += r;
+    h.update(b.subarray(0, r));
+    at += r;
   }
-  return createHash("sha256").update(b.subarray(0, got)).digest("hex");
+  return h;
 }
 
 const bind = (o: Record<string, unknown>) => {
@@ -151,35 +197,54 @@ const bind = (o: Record<string, unknown>) => {
 
 /** Tail one logical source across its generations (oldest first). */
 function streamSource(ctx: Ctx, host: string, kind: string, source: string, files: string[], onLine: (line: string, absOff: number, file: string) => void, flush: () => void, marker?: Buffer) {
-  const { db, stmts } = ctx;
+  const { db, stmts, tails } = ctx;
   const live = new Set<number>();
   for (const path of files) {
     if (!existsSync(path)) continue;
-    const fd = openRegular(path);
-    if (fd === null) { ctx.skipped++; continue; } // symlink, FIFO, socket, device
+    const opened = openRegular(path);
+    if (opened === null) { ctx.skipped++; continue; } // symlink, FIFO, socket, device
+    let fd = opened, inode = -1, byHold = false, kept = false;
     try {
       const s = fstatSync(fd);
-      const inode = Number(s.ino), size = s.size;
+      const dev = Number(s.dev), size = s.size;
+      inode = Number(s.ino);
       live.add(inode);
+      const held = tails.get(source, inode);
+      if (held && held.dev === dev) { byHold = true; closeSync(opened); fd = held.fd; } // the file we hold: nobody else's inode
+      else if (held) tails.drop(source, inode); // the same number on another device: not the file we hold
       const hb = Buffer.alloc(Math.min(HEAD, size));
       if (hb.length) readSync(fd, hb, 0, hb.length, 0);
       const head = hb.toString("base64");
-      const prev = stmts.stateGet.get(source, inode) as { offset: number; size: number; head: string; tail: string | null } | null;
-      let offset = 0;
+      const prev = stmts.stateGet.get(source, inode) as { offset: number; size: number; head: string; prefix: string | null } | null;
+      let offset = 0, hash: Hash | null = null;
       if (prev) {
         const ph = Buffer.from(prev.head, "base64");
         const fits = ph.length <= hb.length && hb.subarray(0, ph.length).equals(ph) && size >= prev.offset;
-        if (fits && prev.tail !== null && tailOf(fd, prev.offset) === prev.tail) offset = prev.offset; // proved: continue
-        else if (fits && prev.tail === null) offset = 0; // saved before tails: unproved, read again (nothing lost)
-        else ctx.st.lost_bytes += Math.max(0, prev.size - prev.offset); // another generation on this inode, or cut
+        if (fits && byHold && held!.offset === prev.offset && held!.prefix === prev.prefix) hash = held!.hash; // held since: proved
+        else if (fits && prev.prefix !== null) {
+          const h = hashPrefix(fd, prev.offset, ctx.chunk);
+          ctx.st.verify_bytes += prev.offset;
+          if (h.copy().digest("hex") === prev.prefix) hash = h; // the same bytes: proved
+        }
+        if (hash) offset = prev.offset;
+        else if (!(fits && prev.prefix === null)) ctx.st.lost_bytes += Math.max(0, prev.size - prev.offset); // another generation on this inode, or cut
+        // (fits, prefix NULL: saved before prefixes, unproved: read again from 0, nothing counted lost)
       }
+      const sum = hash ?? createHash("sha256"); // of [0, consumed)
+      const hold = (at: number, prefix: string) => { tails.set(source, inode, { fd, dev, offset: at, prefix, hash: sum }); kept = true; };
       if (offset === size) {
-        stmts.statePut.run(source, inode, host, kind, path, size, offset, head, Date.now(), tailOf(fd, offset));
+        const prefix = sum.copy().digest("hex");
+        stmts.statePut.run(source, inode, host, kind, path, size, offset, head, Date.now(), prefix);
+        hold(offset, prefix);
         continue;
       }
       let pos = offset, consumed = offset, carry: Buffer = Buffer.alloc(0), pending = 0;
       const b = Buffer.allocUnsafe(Math.min(ctx.chunk, size - offset)); // one read buffer per file
-      const commit = () => db.transaction(() => { flush(); stmts.statePut.run(source, inode, host, kind, path, size, consumed, head, Date.now(), tailOf(fd, consumed)); })();
+      let prefix = "";
+      const commit = () => {
+        prefix = sum.copy().digest("hex");
+        db.transaction(() => { flush(); stmts.statePut.run(source, inode, host, kind, path, size, consumed, head, Date.now(), prefix); })();
+      };
       while (pos < size) {
         const n = Math.min(b.length, size - pos);
         const got = readSync(fd, b, 0, n, pos);
@@ -206,15 +271,18 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
             start = nl + 1;
           }
         }
+        if (start) sum.update(buf.subarray(0, start)); // the lines consumed: buf[0] is at `consumed`
         carry = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
         consumed = base + start;
         if (pending >= 5000) { commit(); pending = 0; }
       }
       commit();
+      hold(consumed, prefix);
     } catch (e) {
       ctx.onError(`${kind} ${path}`, e);
     } finally {
-      closeSync(fd);
+      // not held (a failure: its hash may be past what the store has): let go
+      if (!kept) { if (byHold) tails.drop(source, inode); else closeQuietly(fd); }
     }
   }
   // Generations not seen this pass: count, drop at the 2nd consecutive miss, and count
@@ -225,7 +293,11 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
     if (k.missing + 1 >= 2) {
       if (k.offset < k.size) ctx.st.lost_bytes += k.size - k.offset;
       db.query(`DELETE FROM ingest_state WHERE source = ? AND inode = ?`).run(source, k.inode);
-    } else db.query(`UPDATE ingest_state SET missing = missing + 1 WHERE source = ? AND inode = ?`).run(source, k.inode);
+      tails.drop(source, k.inode);
+    } else {
+      db.query(`UPDATE ingest_state SET missing = missing + 1 WHERE source = ? AND inode = ?`).run(source, k.inode);
+      tails.keep(source, k.inode); // held, it can come back under another name and still be ours
+    }
   }
   ctx.progress();
 }
@@ -541,9 +613,19 @@ export function refreshCounts(db: Database) {
 
 /** One full pass over every root. Never throws: failures are counted in meta. */
 export function ingestOnce(db: Database, roots: HostRoot[], opts: IngestOpts = {}): IngestStats {
+  const tails = opts.tails ?? new Tails();
+  try {
+    return pass(db, roots, opts, tails);
+  } finally {
+    if (opts.tails) tails.sweep();
+    else tails.close();
+  }
+}
+
+function pass(db: Database, roots: HostRoot[], opts: IngestOpts, tails: Tails): IngestStats {
   const t0 = performance.now();
   const deadline = Date.now() + (opts.budgetMs ?? 10 * 60_000);
-  const st: IngestStats = { ms: 0, requests: 0, traces: 0, legacy: 0, sessions: 0, workers: 0, bad_lines: 0, errors: 0, lost_bytes: 0, pruned: 0 };
+  const st: IngestStats = { ms: 0, requests: 0, traces: 0, legacy: 0, sessions: 0, workers: 0, bad_lines: 0, errors: 0, lost_bytes: 0, pruned: 0, verify_bytes: 0 };
   const ctx: Ctx = {
     db, st, stmts: prepare(db), chunk: Math.max(1, opts.chunk ?? 1 << 20), headBytes: Math.max(256, opts.headBytes ?? 64 << 10),
     onError: (where, e) => {
@@ -551,7 +633,7 @@ export function ingestOnce(db: Database, roots: HostRoot[], opts: IngestOpts = {
       try { metaSet(db, "last_error", `${new Date().toISOString()} ${where}: ${String(e).slice(0, 300)}`); } catch {}
     },
     progress: opts.onProgress ?? (() => {}),
-    dirtyDays: new Set(), dirtyLegacy: new Set(), sessionsDirty: false, skipped: 0,
+    dirtyDays: new Set(), dirtyLegacy: new Set(), sessionsDirty: false, skipped: 0, tails,
   };
   for (const r of roots) {
     for (const [name, fn] of [["jsonl", () => ingestJsonl(ctx, r)], ["legacy", () => ingestLegacy(ctx, r)], ["sessions", () => ingestSessions(ctx, r, deadline)], ["workers", () => ingestWorkers(ctx, r, deadline)]] as const) {

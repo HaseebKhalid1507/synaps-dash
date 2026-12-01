@@ -333,12 +333,21 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
   rename, so a rotated generation is finished from where it left off and the fresh file is
   read from 0.
 - **Generations:** an inode doesn't name a generation (ext4 gives a freed inode to the next
-  file created, so the fresh log can sit on the dropped one's inode), and neither do its first
-  64 bytes (trace records of one session share them). So a saved offset is used only when the
-  file still has the same first 64 bytes, at least that many bytes, and the same 4 KiB just
-  before the offset (by hash). Otherwise the file is read again from 0, and since every insert
-  is idempotent, that costs time, never a record. What was seen but not read of a generation
-  that is gone is counted (`lost_bytes`, a lower bound).
+  file created, so the fresh log can sit on the dropped one's inode), and no sample of a file
+  does either (two generations can share their first bytes, their size and their last
+  records). So a saved offset is used only when it's proved to be this file's:
+  - **within the worker's life,** by keeping the file open between passes: an open file is
+    never freed, so no other file can get its inode, and that inode on the same device is the
+    same file;
+  - **otherwise** (a new worker, or the CLI), by content: the store keeps the SHA-256 of every
+    byte the offset covers, and the file's first that-many bytes must hash to it. That reads
+    each log once when a worker starts.
+
+  Otherwise the file is read again from 0, and since every insert is idempotent, that costs
+  time, never a record. What was seen but not read of a generation that is gone is counted
+  (`lost_bytes`, a lower bound). A log rewritten in place (truncated and written again on the
+  same inode) is caught only if it's then shorter than the offset, as with `tail -F`; Synaps
+  only appends to a log, and rotates it by rename.
 - **Rollups:** the worker keeps daily rollups, so queries read a row per day, not a row per
   request.
 - **Errors:** they're counted in `telemetry.health` and never take the extension down.
