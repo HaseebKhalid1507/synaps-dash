@@ -209,6 +209,42 @@ test("pipelined small requests: at most the budget's count is split off at once,
   expect(s.paused).toBe(false);
 });
 
+test("one read of 1,000 small requests, the first held: all are counted (the one being answered, those split off, the lines not yet split) and reading pauses", async () => {
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let first = true;
+  const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); }); // the default limits
+  const batch = Array.from({ length: 1000 }, (_, i) => req(i + 1)).join("");
+  c.data(Buffer.from(batch));
+  await tick();
+  expect(c.pending()).toEqual({ requests: 1000, bytes: Buffer.byteLength(batch) });
+  expect(s.paused).toBe(true);
+  release();
+  let low = 1000;
+  for (let round = 0; round < 2_000 && s.lines().length < 1000; round++) {
+    await tick();
+    c.drain();
+    const p = c.pending();
+    expect(p.requests).toBe(1000 - s.lines().length); // answered = replied, and only those
+    low = Math.min(low, p.requests);
+  }
+  expect(ids(s)).toEqual(Array.from({ length: 1000 }, (_, i) => i + 1));
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+  expect(s.paused).toBe(false);
+});
+
+test("a writer that takes nothing: the first reply waits, and the 999 requests after it are counted, unanswered", async () => {
+  const s = psink(0);
+  const c = new Conn(s, echo);
+  const batch = Array.from({ length: 1000 }, (_, i) => req(i + 1)).join("");
+  c.data(Buffer.from(batch));
+  for (let i = 0; i < 20; i++) await tick();
+  expect(c.pending()).toEqual({ requests: 999, bytes: Buffer.byteLength(batch) - req(1).length });
+  expect(s.paused).toBe(true);
+  expect(s.got.length).toBe(0);
+});
+
 test("a handler that doesn't answer: reading stops at the budget; when it answers, the rest follow in order", async () => {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));

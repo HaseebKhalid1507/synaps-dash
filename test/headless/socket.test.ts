@@ -95,7 +95,7 @@ describe("the default daemon's socket", () => {
     expect(i.config_set).toBe("off");
     expect(i.limits).toEqual({
       max_request_bytes: 65536, max_response_bytes: 4194304,
-      max_pending_requests: 16, max_pending_bytes: 1048576, max_connections: 16, stall_ms: 30000,
+      pause_requests: 16, pause_bytes: 262144, max_pending_bytes: 1048576, max_connections: 16, stall_ms: 30000,
     });
     expect(i.methods).toEqual(METHODS);
   });
