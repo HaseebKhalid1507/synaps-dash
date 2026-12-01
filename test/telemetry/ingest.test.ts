@@ -432,6 +432,81 @@ test("both ends must match: a generation that differs only in its first record (
   expect(keys(db)).toContain("req_p150");
 });
 
+/** A long trace record of a valid shape (review round 2's probe): the fixture with its ids and
+ *  send time changed, a null provider id and 100 network retries. The ids sit between the first
+ *  64 bytes and the last 4 KiB, so two of these differ nowhere a sample of either end looks. */
+const longTrace = (n: number) => {
+  const d = JSON.parse(FX_TRACE);
+  d.turn_id = `turn-1-${n}`;
+  d.request_id = `req-probe-${n}`;
+  d.outcome.timings.send_start_unix_ms = 1793116797000 + n * 1000;
+  d.outcome.retries = Array.from({ length: 100 }, (_, i) => ({ attempt: i + 1, class: "network", delay_ms: 64000 }));
+  d.outcome.provider_request_id = null;
+  d.outcome.stop_reason = "end_turn";
+  return JSON.stringify(d) + "\n";
+};
+const probeIds = (db: any) => (db.query("SELECT local_request_id FROM traces ORDER BY local_request_id").all() as any[]).map((r) => r.local_request_id);
+/** Same length, the same first 64 bytes and the same last 4 KiB: only the middle tells them apart. */
+function alikeAtTheEnds(a: string, b: string) {
+  expect(a.length).toBe(b.length);
+  expect(a.length).toBeGreaterThan(64 + 4096);
+  expect(a.slice(0, 64)).toBe(b.slice(0, 64));
+  expect(a.slice(-4096)).toBe(b.slice(-4096));
+  expect(a).not.toBe(b);
+}
+
+test("a generation that differs only between its first 64 bytes and its last 4 KiB (long records, null provider id) is read, once, after a reopen too", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  alikeAtTheEnds(longTrace(101), longTrace(103));
+  writeFileSync(x, longTrace(101));
+  let db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  const old = statSync(x).ino;
+  newGeneration(x, longTrace(103));
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
+  db.close();
+  db = openDb(sb.db);
+  const again = ingestOnce(db, roots);
+  expect([again.traces, again.bad_lines, again.lost_bytes]).toEqual([0, 0, 0]);
+  expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
+});
+
+test("several records: the same first record and the same trailing records around a changed middle one is another generation", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const ends = Array.from({ length: 8 }, (_, i) => trace(120 + i)).join(""); // over 4 KiB, the same in both
+  const a = trace(101) + trace(102) + ends, b = trace(101) + trace(150) + ends;
+  alikeAtTheEnds(a, b);
+  writeFileSync(x, a);
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(10);
+  const old = statSync(x).ino;
+  newGeneration(x, b);
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(keys(db)).toContain("req_p150");
+  expect(keys(db).length).toBe(11);
+});
+
+test("a larger replacement, alike at both ends of the old offset: its middle and everything after are read", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, longTrace(101));
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const old = statSync(x).ino;
+  newGeneration(x, longTrace(103) + longTrace(104) + trace(105));
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([3, 0]);
+  expect(probeIds(db)).toEqual(["req-1-105", "req-probe-101", "req-probe-103", "req-probe-104"]);
+});
+
 // The checkout's filesystem, not TMPDIR (tmpfs here): the case the review reproduced on ext4.
 const DISK = join(import.meta.dir, "..", "..", ".test-disk");
 const EXT4 = 0xef53;
@@ -466,5 +541,36 @@ test("real rotations on the checkout's filesystem: a fresh log on a reused inode
     }
   }
   if (statfsSync(DISK).type === EXT4) expect(reused).toBe(1); // the case was met, not skipped
+  else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
+});
+
+test("real rotations, long records alike at both ends: the generation on the reused inode is read (the review's ext4 probe)", () => {
+  mkdirSync(DISK, { recursive: true });
+  let tries = 0, reused = 0;
+  for (; tries < 25 && !reused; tries++) {
+    const dir = mkdtempSync(join(DISK, "ingest-"));
+    try {
+      const { roots, x } = traceRoot(dir);
+      const db = openDb(join(dir, "t.db"));
+      writeFileSync(x, longTrace(101));
+      ingestOnce(db, roots);
+      const first = statSync(x).ino;
+      renameSync(x, x + ".1");
+      writeFileSync(x, longTrace(102));
+      renameSync(x, x + ".1");
+      writeFileSync(x, longTrace(103));
+      if (statSync(x).ino === first) reused++;
+      expect(ingestOnce(db, roots).traces).toBe(2);
+      expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-102", "req-probe-103"]);
+      db.close();
+      const again = openDb(join(dir, "t.db"));
+      expect(ingestOnce(again, roots).traces).toBe(0);
+      expect(probeIds(again)).toEqual(["req-probe-101", "req-probe-102", "req-probe-103"]);
+      again.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (statfsSync(DISK).type === EXT4) expect(reused).toBe(1);
   else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
 });
