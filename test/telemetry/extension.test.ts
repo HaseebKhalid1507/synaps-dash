@@ -1,6 +1,6 @@
 // The extension wiring: config → store → worker-thread ingest → queries, off the main thread.
 import { test, expect } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, readFileSync, readdirSync, readlinkSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { startTelemetry, telemetryConfig, defaultDbPath } from "../../telemetry/extension.ts";
 import { sandbox, synthRoot, PERF, SLOW, relaxTimeouts } from "./helpers.ts";
@@ -101,4 +101,133 @@ test("worker-thread ingest of the fixtures; releases come from meta, not a spawn
     expect(t.query!.health({}).ingest.last_run).toBeGreaterThan(0);
     expect(t.query!.cache({}).releases).toEqual([]);
   } finally { t.stop(); sb.done(); }
+}, SLOW);
+
+// ── the worker's lifetime (review round 3) ──
+// A replaced or stopped worker must leave nothing behind: no source file open (deleted ones
+// included), no store connection, no process. A fake below works as a worker thread or as a
+// subprocess (IPC): whichever the extension starts.
+
+/** This process's open files under `dir`. */
+const openUnder = (dir: string, pid: number | "self" = "self") => {
+  try {
+    return readdirSync(`/proc/${pid}/fd`).map((f) => { try { return readlinkSync(`/proc/${pid}/fd/${f}`); } catch { return ""; } }).filter((l) => l.startsWith(dir + "/"));
+  } catch { return []; }
+};
+/** Live child processes of this one whose command line holds `needle`. */
+const children = (needle: string) => readdirSync("/proc").filter((d) => /^\d+$/.test(d)).filter((pid) => {
+  try {
+    const st = readFileSync(`/proc/${pid}/stat`, "utf8");
+    if (Number(st.slice(st.lastIndexOf(")") + 2).split(" ")[1]) !== process.pid) return false;
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(needle);
+  } catch { return false; }
+}).map(Number);
+const until = async (ok: () => boolean, ms = 60_000) => { const end = Date.now() + ms; while (Date.now() < end && !ok()) await Bun.sleep(20); return ok(); };
+const traceLine = (n: number) => readFileSync(join(import.meta.dir, "fixtures/bella/cache/request-trace.jsonl"), "utf8").split("\n")[0].replace('"req-1-1"', `"req-1-${n}"`).replace('"req_fx1"', `"req_w${n}"`) + "\n";
+
+test("the real worker, replaced by the watchdog again and again with its logs unlinked meanwhile, leaves nothing open; stop() leaves nothing either", async () => {
+  const sb = sandbox();
+  const root = join(sb.dir, "w");
+  mkdirSync(join(root, "cache"), { recursive: true });
+  const x = join(root, "cache", "request-trace.jsonl");
+  const logs: string[] = [];
+  // one pass, then a long sleep: silent, so the watchdog replaces it
+  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "w", sources: `w=${root}`, includeLocal: false, intervalMs: 600_000, staleMs: 400, restartBaseMs: 20 }, (...a) => logs.push(a.join(" ")));
+  const traces = () => t.query!.health({}).ingest.rows.traces;
+  const worker = "telemetry/worker.ts";
+  try {
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(x, traceLine(100 + i)); // a fresh log for this worker
+      expect(await until(() => traces() === i)).toBe(true);
+      const spawns = t.stats().spawns;
+      unlinkSync(x); // gone while this worker may still have it
+      expect(await until(() => t.stats().spawns > spawns)).toBe(true); // replaced
+      expect(children(worker).length).toBeLessThanOrEqual(1);
+      for (const pid of children(worker)) expect(openUnder(root, pid)).toEqual([]);
+      expect(openUnder(root)).toEqual([]);
+    }
+  } finally {
+    t.stop();
+  }
+  await until(() => children(worker).length === 0 && openUnder(sb.dir).length <= 3, 10_000);
+  expect(children(worker)).toEqual([]);
+  expect(openUnder(root)).toEqual([]); // no source file, deleted or not
+  // the store: only the main thread's own connection (t.db, -wal, -shm), none of a worker's
+  expect(openUnder(sb.dir).map((l) => l.slice(sb.dir.length + 1)).sort()).toEqual(["t.db", "t.db-shm", "t.db-wal"]);
+  expect(logs.filter((l) => l.includes("silent for")).length).toBe(t.stats().spawns - 1); // every restart was a replacement
+  sb.done();
+}, SLOW);
+
+test("an old worker's exit never starts another one: one live worker at a time, one restart per replacement", async () => {
+  const sb = sandbox();
+  const url = fake(sb.dir, "silent2.ts", `const quiet = () => {}; if (typeof process.send === "function") process.on("message", quiet); else self.onmessage = quiet;`);
+  const logs: string[] = [];
+  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: url, staleMs: 150, restartBaseMs: 10 }, (...a) => logs.push(a.join(" ")));
+  let most = 0;
+  try {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline && t.stats().spawns < 6) { most = Math.max(most, children("silent2.ts").length); await Bun.sleep(5); }
+    await Bun.sleep(300); // late exits land
+    most = Math.max(most, children("silent2.ts").length);
+  } finally { t.stop(); }
+  expect(t.stats().spawns).toBeGreaterThanOrEqual(6);
+  expect(most).toBeLessThanOrEqual(1);
+  expect(logs.filter((l) => l.includes("exited")).length).toBe(0); // a replaced worker's exit is not news
+  expect(await until(() => children("silent2.ts").length === 0, 10_000)).toBe(true);
+  sb.done();
+}, SLOW);
+
+test("at a low descriptor limit (256), more logs than it (2 roots, 100 rotated generations, 220 daily logs): all read; replacements keep the headroom; ingest works after them", () => {
+  const sb = sandbox();
+  const day = (i: number) => new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
+  const usage = (d: string, i: number) => `${d}T10:00:00.${String(i).padStart(6, "0")}Z DEBUG ThreadId(1) Token Usage: ${i} input | 2 output | 3 cache_read | 4 cache_create\n`;
+  const api = (id: string) => JSON.stringify({ ts: 1793120000000, request_id: id, model: "claude-opus-5-5", attempt: 1, ttft_ms: 0, total_ms: 1000, stop_reason: "end_turn", usage: { input: 1, output: 2, cache_read: 0, cache_write: 0 } }) + "\n";
+  for (const [host, days, gens] of [["a", 160, 100], ["b", 60, 0]] as const) {
+    const base = join(sb.dir, host, ".synaps-cli"), cache = join(sb.dir, host, ".cache", "synaps");
+    mkdirSync(base, { recursive: true });
+    mkdirSync(cache, { recursive: true });
+    for (let i = 0; i < days; i++) writeFileSync(join(base, `synaps.log.${day(i)}`), usage(day(i), i + 1));
+    for (let g = 1; g <= gens; g++) writeFileSync(join(cache, `api-log.jsonl.${g}`), api(`req_${host}${g}`));
+    writeFileSync(join(cache, "api-log.jsonl"), api(`req_${host}0`));
+    if (host === "a") writeFileSync(join(cache, "request-trace.jsonl"), traceLine(101));
+  }
+  const want = { requests: 102, traces: 1, legacy: 220 };
+  const child = join(sb.dir, "lowfd.ts");
+  writeFileSync(child, `
+    const fs = require("node:fs");
+    const [tree, dir] = process.argv.slice(2);
+    const { startTelemetry } = await import(tree + "/telemetry/extension.ts");
+    const t = startTelemetry({ enabled: true, dbPath: dir + "/t.db", host: "a", sources: \`a=\${dir}/a,b=\${dir}/b\`, includeLocal: false, intervalMs: 600_000, staleMs: 1500, restartBaseMs: 20 }, () => {});
+    const rows = () => { const r = t.query.health({}).ingest.rows; return { requests: r.requests, traces: r.traces, legacy: r.legacy }; };
+    const until = async (ok, ms) => { const end = Date.now() + ms; while (Date.now() < end && !ok()) await Bun.sleep(25); return ok(); };
+    const headroom = () => { const fds = []; try { for (;;) fds.push(fs.openSync("/dev/null", "r")); } catch {} for (const f of fds) fs.closeSync(f); return fds.length; };
+    const want = ${JSON.stringify(want)};
+    const out = {};
+    out.all = await until(() => JSON.stringify(rows()) === JSON.stringify(want), 30_000);
+    out.first = { rows: rows(), headroom: headroom(), spawns: t.stats().spawns };
+    await until(() => t.stats().spawns >= out.first.spawns + 4, 30_000);
+    fs.appendFileSync(dir + "/a/.cache/synaps/api-log.jsonl", ${JSON.stringify(api("req_after"))});
+    out.more = await until(() => rows().requests === want.requests + 1, 30_000);
+    const h = t.query.health({}).ingest;
+    out.after = { rows: rows(), headroom: headroom(), spawns: t.stats().spawns, errors: h.errors, last_error: h.last_error, skipped: h.skipped_files };
+    t.stop();
+    await Bun.sleep(1500);
+    out.stopped = headroom();
+    console.log(JSON.stringify(out));
+    process.exit(0);
+  `);
+  const r = Bun.spawnSync(["bash", "-c", `ulimit -n 256 && exec "$0" "$@"`, process.execPath, child, join(import.meta.dir, "..", ".."), sb.dir], { stdout: "pipe", stderr: "pipe" });
+  const o = JSON.parse(r.stdout.toString().trim().split("\n").at(-1) || "{}");
+  try {
+    expect(o.first?.rows).toEqual(want);
+    expect(o.all).toBe(true);
+    expect(o.after.spawns).toBeGreaterThanOrEqual(o.first.spawns + 4);
+    expect(o.more).toBe(true);
+    expect([o.after.errors, o.after.skipped]).toEqual([0, 0]);
+    expect(o.after.headroom).toBe(o.first.headroom); // replacements cost no descriptors
+    expect(o.stopped).toBeGreaterThanOrEqual(o.first.headroom);
+    expect(o.first.headroom).toBeGreaterThan(150); // an unrelated open has room
+  } finally {
+    sb.done();
+  }
 }, SLOW);
