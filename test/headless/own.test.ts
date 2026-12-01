@@ -129,6 +129,7 @@ test("a dangling symlink or a regular file at the path is refused and left alone
     }
   } finally { s1.stop(); s2.stop(); }
   expect([existsSync(p1), existsSync(p2)]).toEqual([false, false]);
+  for (const p of [p1, p2]) (await claim(p)).release(); // a stop lets go of the path's lock
 });
 
 test("a server's stop removes only its own socket: a listener that took the path since stays reachable", async () => {
@@ -166,7 +167,7 @@ test("ownership lasts the server's life and ends with its process: a second clai
   try {
     const out = child.stdout.getReader();
     expect(new TextDecoder().decode((await out.read()).value)).toContain("serving");
-    await expect(claim(p)).rejects.toThrow(/already served/);
+    await expect(claim(p)).rejects.toThrow(/another instance/); // its lock, not just its live socket
     child.kill(9); // no cleanup runs: the socket file stays, the kernel drops the lock
     await child.exited;
     expect(lstatSync(p).isSocket()).toBe(true);
@@ -183,4 +184,9 @@ test("the run dir must be private: one that others can enter, or a symlink, is r
   symlinkSync(real, alias);
   await expect(claim(join(alias, "synaps-telemetry.sock"))).rejects.toThrow(/private/);
   for (const d of [open, real]) expect(require("node:fs").readdirSync(d)).toEqual([]);
+  // nor is a symlink at the lock's path followed
+  const d = runDir(), p = join(d, "synaps-telemetry.sock");
+  symlinkSync(join(d, "elsewhere"), p + ".lock");
+  await expect(claim(p)).rejects.toThrow();
+  expect(existsSync(join(d, "elsewhere"))).toBe(false);
 });

@@ -111,6 +111,7 @@ export class Conn {
   /** The peer is gone: nothing more is read, written or kept. */
   close() {
     this.closed = this.stopped = true;
+    this.ending = false;
     this.queue = [];
     this.queuedBytes = 0;
     this.inBuf = Buffer.alloc(0);
@@ -209,7 +210,6 @@ export class Conn {
   }
 
   private flush() {
-    if (this.closed) return;
     while (this.out.length) {
       const n = this.sink.write(this.out);
       if (!(n > 0)) return; // the rest goes on the next drain

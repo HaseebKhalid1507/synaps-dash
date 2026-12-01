@@ -384,7 +384,7 @@ test("a generation that grew, or was rotated to .1, is continued from its offset
 test("state from before generation fingerprints (an upgraded store) is not trusted: the file is read again from 0, nothing counted lost", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);
-  writeFileSync(x, trace(101) + "not json\n");
+  writeFileSync(x, trace(101) + "not json\n" + trace(102).slice(0, 90)); // a fragment: was it lost? can't be told
   const db = openDb(sb.db);
   ingestOnce(db, roots);
   const old = statSync(x).ino;
@@ -397,6 +397,22 @@ test("state from before generation fingerprints (an upgraded store) is not trust
   expect(keys(db)).toEqual(["req_p101", "req_p103"]);
   const next = ingestOnce(db, roots);
   expect([next.traces, next.bad_lines]).toEqual([0, 0]); // fingerprinted now: continued, not re-read
+});
+
+test("both ends must match: a generation that differs only in its first record (beyond the 4 KiB window) is read again", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const rest = Array.from({ length: 12 }, (_, i) => trace(110 + i)).join("");
+  expect(rest.length).toBeGreaterThan(4096);
+  writeFileSync(x, trace(101) + rest);
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(13);
+  const old = statSync(x).ino;
+  newGeneration(x, trace(150, "session-9-1793116999999") + rest); // another first record, the same last 4 KiB
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(keys(db)).toContain("req_p150");
 });
 
 // The checkout's filesystem, not TMPDIR (tmpfs here): the case the review reproduced on ext4.
