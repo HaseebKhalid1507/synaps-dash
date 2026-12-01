@@ -5,7 +5,7 @@
 // main thread's watchdog knows the worker is alive.
 
 import { openDb, metaGet, metaSet } from "./schema.ts";
-import { ingestOnce, refreshReleases, Tails, type HostRoot } from "./ingest.ts";
+import { ingestOnce, refreshReleases, type HostRoot } from "./ingest.ts";
 
 declare var self: Worker;
 
@@ -15,12 +15,9 @@ const RELEASES_EVERY = 10 * 60_000;
 self.onmessage = async (e: MessageEvent<Init>) => {
   const { dbPath, roots, intervalMs, releasesRepo } = e.data;
   const db = openDb(dbPath);
-  // Logs held open between passes: a saved offset stays proved without reading the file again
-  // (ingest.ts). If the watchdog replaces this worker, they stay open until the process exits.
-  const tails = new Tails();
   for (;;) {
     try {
-      const st = ingestOnce(db, roots, { budgetMs: 60_000, onProgress: () => postMessage({ type: "beat" }), tails });
+      const st = ingestOnce(db, roots, { budgetMs: 60_000, onProgress: () => postMessage({ type: "beat" }) });
       if (releasesRepo && Date.now() - Number(metaGet(db, "releases_at") ?? 0) > RELEASES_EVERY) await refreshReleases(db, releasesRepo);
       postMessage({ type: "pass", stats: st });
     } catch (err) {

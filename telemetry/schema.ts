@@ -189,6 +189,13 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE ingest_state ADD COLUMN prefix TEXT;
   `,
+  // v5 (additive): what else proves a saved offset without reading the file (ingest.ts): its
+  // device and birth time ("dev:btime_ns"), and its status ("dev:size:mtime_ns:ctime_ns"), each
+  // only once older than the settle time. NULL: not known, nothing proved by it.
+  `
+  ALTER TABLE ingest_state ADD COLUMN birth TEXT;
+  ALTER TABLE ingest_state ADD COLUMN stamp TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

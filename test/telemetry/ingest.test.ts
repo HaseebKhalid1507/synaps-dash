@@ -3,7 +3,7 @@ import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, 
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { openDb } from "../../telemetry/schema.ts";
-import { ingestOnce, resolveRoot, parseSources, scanArchiveRefs, localRoot, Tails } from "../../telemetry/ingest.ts";
+import { ingestOnce, resolveRoot, parseSources, scanArchiveRefs, localRoot } from "../../telemetry/ingest.ts";
 import { sandbox, FIXTURES, relaxTimeouts } from "./helpers.ts";
 
 relaxTimeouts();
@@ -575,171 +575,40 @@ test("real rotations, long records alike at both ends: the generation on the reu
   else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
 });
 
-// Held between passes (Tails): what the worker does. A file held open is never freed, so its
-// inode can't be given to another file; the content proof is then needed only by a new worker.
+// Round 3's held files (Tails) are gone (review round 3): no file is held open between passes;
+// identity.test.ts has what proves an offset now, and that no pass leaves a file open.
 
 /** The files this process has open under `dir`. */
 const openUnder = (dir: string) => readdirSync("/proc/self/fd").map((f) => { try { return readlinkSync(`/proc/self/fd/${f}`); } catch { return ""; } }).filter((l) => l.startsWith(dir + "/"));
 
-test("held between passes: a rotated-away generation's inode is never reused while held, and every record is read (real rotations)", () => {
-  mkdirSync(DISK, { recursive: true });
-  for (let i = 0; i < 10; i++) {
-    const dir = mkdtempSync(join(DISK, "held-"));
-    const tails = new Tails();
-    try {
-      const { roots, x } = traceRoot(dir);
-      const db = openDb(join(dir, "t.db"));
-      writeFileSync(x, longTrace(101));
-      ingestOnce(db, roots, { tails });
-      const first = statSync(x).ino;
-      renameSync(x, x + ".1");
-      writeFileSync(x, longTrace(102));
-      renameSync(x, x + ".1"); // record 1's generation unlinked: held, so not freed
-      writeFileSync(x, longTrace(103));
-      expect(statSync(x).ino).not.toBe(first);
-      const st = ingestOnce(db, roots, { tails });
-      expect([st.traces, st.verify_bytes, st.lost_bytes]).toEqual([2, 0, 0]);
-      expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-102", "req-probe-103"]);
-      expect(openUnder(join(dir, "t")).filter((l) => l.endsWith(" (deleted)")).length).toBe(1); // pinned while its state is kept…
-      ingestOnce(db, roots, { tails });
-      expect(openUnder(join(dir, "t")).filter((l) => l.endsWith(" (deleted)")).length).toBe(0); // …let go when it's dropped
-      db.close();
-    } finally {
-      tails.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-});
-
-test("held: a generation that grew is continued without reading it again; a new worker proves it by content, once", () => {
-  sb = sandbox();
-  const { roots, x } = traceRoot(sb.dir);
-  writeFileSync(x, trace(101) + "not json\n");
-  const db = openDb(sb.db);
-  const tails = new Tails();
-  try {
-    expect(ingestOnce(db, roots, { tails }).bad_lines).toBe(1);
-    appendFileSync(x, trace(102));
-    const held = ingestOnce(db, roots, { tails });
-    expect([held.traces, held.bad_lines, held.verify_bytes]).toEqual([1, 0, 0]);
-  } finally {
-    tails.close();
-  }
-  const fresh = new Tails(); // the worker replaced: nothing held
-  try {
-    const first = ingestOnce(db, roots, { tails: fresh });
-    expect([first.traces, first.bad_lines, first.lost_bytes, first.verify_bytes]).toEqual([0, 0, 0, statSync(x).size]);
-    appendFileSync(x, trace(103));
-    const next = ingestOnce(db, roots, { tails: fresh });
-    expect([next.traces, next.bad_lines, next.verify_bytes]).toEqual([1, 0, 0]);
-  } finally {
-    fresh.close();
-  }
-});
-
-test("open files: a pass without Tails leaves none; with Tails one per generation, all let go by close()", () => {
-  sb = sandbox();
-  const { roots, x } = traceRoot(sb.dir);
-  writeFileSync(x + ".1", trace(101));
-  writeFileSync(x, trace(102));
-  const db = openDb(sb.db);
-  ingestOnce(db, roots);
-  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
-  const tails = new Tails();
-  ingestOnce(db, roots, { tails });
-  ingestOnce(db, roots, { tails });
-  expect(openUnder(join(sb.dir, "t")).sort()).toEqual([x, x + ".1"]);
-  expect(tails.size).toBe(2);
-  tails.close();
-  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
-});
-
-test("held: let go when its state is dropped (gone two passes), or when no pass looks at its source", () => {
-  sb = sandbox();
-  const { roots, x } = traceRoot(sb.dir);
-  writeFileSync(x, trace(101));
-  const db = openDb(sb.db);
-  const tails = new Tails();
-  try {
-    ingestOnce(db, roots, { tails });
-    renameSync(x, join(sb.dir, "parked"));
-    ingestOnce(db, roots, { tails });
-    expect(tails.size).toBe(1); // unseen once: kept (it can come back under another name)
-    ingestOnce(db, roots, { tails });
-    expect(tails.size).toBe(0);
-    renameSync(join(sb.dir, "parked"), x);
-    ingestOnce(db, roots, { tails });
-    expect(tails.size).toBe(1);
-    ingestOnce(db, [], { tails }); // the root gone from the config
-    expect(tails.size).toBe(0);
-  } finally {
-    tails.close();
-  }
-});
-
-test("held, but cut below its offset (truncated in place): read again from 0, the unread counted lost", () => {
+test("cut below its offset (truncated in place): read again from 0, the unread counted lost", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);
   const frag = trace(102).slice(0, 150);
   writeFileSync(x, trace(101) + trace(104) + frag);
   const db = openDb(sb.db);
-  const tails = new Tails();
-  try {
-    ingestOnce(db, roots, { tails });
-    const ino = statSync(x).ino;
-    truncateSync(x, 0);
-    appendFileSync(x, trace(105));
-    expect(statSync(x).ino).toBe(ino);
-    const st = ingestOnce(db, roots, { tails });
-    expect([st.traces, st.lost_bytes]).toEqual([1, 150]);
-    expect(keys(db)).toEqual(["req_p101", "req_p104", "req_p105"]);
-  } finally {
-    tails.close();
-  }
+  ingestOnce(db, roots);
+  const ino = statSync(x).ino;
+  truncateSync(x, 0);
+  appendFileSync(x, trace(105));
+  expect(statSync(x).ino).toBe(ino);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 150]);
+  expect(keys(db)).toEqual(["req_p101", "req_p104", "req_p105"]);
 });
 
-test("held, but the store's state isn't what we hold (another writer, an older store): the store's state decides", () => {
+test("the store's state decides (another writer, an older store): no proof, read again from 0; offset 0, from 0", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);
   writeFileSync(x, trace(101) + "not json\n");
   const db = openDb(sb.db);
-  const tails = new Tails();
-  try {
-    ingestOnce(db, roots, { tails });
-    db.run("UPDATE ingest_state SET prefix = NULL"); // no proof: read again from 0, nothing lost
-    expect([ingestOnce(db, roots, { tails }).bad_lines, ingestOnce(db, roots, { tails }).bad_lines]).toEqual([1, 0]);
-    const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256 of nothing
-    db.run("UPDATE ingest_state SET offset = 0, prefix = ?", [empty]); // offset 0: proved, from 0
-    const st = ingestOnce(db, roots, { tails });
-    expect([st.bad_lines, st.lost_bytes]).toEqual([1, 0]);
-  } finally {
-    tails.close();
-  }
-});
-
-test("held on another device proves nothing: the file is proved by content", () => {
-  sb = sandbox();
-  const { roots, x } = traceRoot(sb.dir);
-  writeFileSync(x, longTrace(101));
-  const db = openDb(sb.db);
-  const tails = new Tails();
-  try {
-    ingestOnce(db, roots, { tails });
-    const old = statSync(x).ino;
-    const h = tails.get(TRACES, old)!;
-    newGeneration(x, longTrace(103));
-    reuse(db, old, x);
-    // a held file with the new file's inode number, on another device
-    const other = join(sb.dir, "elsewhere");
-    writeFileSync(other, "");
-    tails.set(TRACES, statSync(x).ino, { ...h, fd: openSync(other, "r"), dev: h.dev + 1 });
-    const st = ingestOnce(db, roots, { tails });
-    expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
-    expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
-    expect(openUnder(sb.dir)).not.toContain(other); // let go, not leaked
-  } finally {
-    tails.close();
-  }
+  ingestOnce(db, roots);
+  db.run("UPDATE ingest_state SET prefix = NULL, birth = NULL, stamp = NULL"); // no proof: read again from 0, nothing lost
+  expect([ingestOnce(db, roots).bad_lines, ingestOnce(db, roots).bad_lines]).toEqual([1, 0]);
+  const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256 of nothing
+  db.run("UPDATE ingest_state SET offset = 0, prefix = ?, birth = NULL, stamp = NULL", [empty]); // offset 0: proved, from 0
+  const st = ingestOnce(db, roots);
+  expect([st.bad_lines, st.lost_bytes]).toEqual([1, 0]);
 });
 
 test("a pass that commits as it goes (over 5,000 lines): the saved prefix is the hash of what the last commit covers", () => {
@@ -755,30 +624,25 @@ test("a pass that commits as it goes (over 5,000 lines): the saved prefix is the
   expect([fresh.requests, fresh.bad_lines, fresh.lost_bytes, fresh.verify_bytes]).toEqual([0, 0, 0, statSync(p).size]);
 });
 
-test("a pass that fails while reading a held file lets it go: the saved prefix stays the hash of what its offset covers", () => {
+test("a pass that fails while reading a file leaves it closed, and the saved prefix the hash of what its offset covers", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);
   writeFileSync(x, trace(101) + "not json\n");
   const db = openDb(sb.db);
   const refuse = () => db.run("CREATE TEMP TRIGGER no_traces BEFORE INSERT ON main.traces BEGIN SELECT RAISE(ABORT, 'refused'); END");
   refuse();
-  expect(ingestOnce(db, roots).errors).toBe(1); // without Tails: the file isn't left open
+  expect(ingestOnce(db, roots).errors).toBe(1);
   expect(openUnder(join(sb.dir, "t"))).toEqual([]);
   db.run("DROP TRIGGER no_traces");
-  const tails = new Tails();
-  try {
-    ingestOnce(db, roots, { tails });
-    appendFileSync(x, trace(102));
-    refuse();
-    const failed = ingestOnce(db, roots, { tails });
-    expect([failed.errors, failed.traces]).toEqual([1, 0]);
-    expect(tails.size).toBe(0);
-    db.run("DROP TRIGGER no_traces");
-    const st = ingestOnce(db, roots, { tails });
-    expect([st.traces, st.bad_lines]).toEqual([1, 0]);
-  } finally {
-    tails.close();
-  }
-  const fresh = ingestOnce(db, roots); // a new worker: the saved prefix must match the file
+  ingestOnce(db, roots);
+  appendFileSync(x, trace(102));
+  refuse();
+  const failed = ingestOnce(db, roots);
+  expect([failed.errors, failed.traces]).toEqual([1, 0]);
+  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
+  db.run("DROP TRIGGER no_traces");
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.bad_lines]).toEqual([1, 0]);
+  const fresh = ingestOnce(db, roots); // the saved prefix must match the file
   expect([fresh.traces, fresh.bad_lines, fresh.lost_bytes, fresh.verify_bytes]).toEqual([0, 0, 0, statSync(x).size]);
 });

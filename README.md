@@ -337,28 +337,34 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
 
 **How it ingests:**
 - **The loop:** ingest runs every 5 s in a worker thread, so the extension never waits on it,
-  and a watchdog replaces the worker if it goes quiet. A replaced worker's open logs (see
-  "Generations") stay open until the extension stops: one file per log generation it tracked,
-  each time.
+  and a watchdog replaces the worker if it goes quiet.
 - **Logs:** each log is tailed from a saved byte offset per (file, inode). Synaps rotates by
   rename, so a rotated generation is finished from where it left off and the fresh file is
-  read from 0.
+  read from 0. A file is open only while a pass reads it.
 - **Generations:** an inode doesn't name a generation (ext4 gives a freed inode to the next
   file created, so the fresh log can sit on the dropped one's inode), and no sample of a file
   does either (two generations can share their first bytes, their size and their last
-  records). So a saved offset is used only when it's proved to be this file's:
-  - **within the worker's life,** by keeping the file open between passes: an open file is
-    never freed, so no other file can get its inode, and that inode on the same device is the
-    same file;
-  - **otherwise** (a new worker, or the CLI), by content: the store keeps the SHA-256 of every
-    byte the offset covers, and the file's first that-many bytes must hash to it. That reads
-    each log once when a worker starts.
+  records). So a saved offset is used only when it's proved to be this file's, by the first
+  of these that applies:
+  - **its birth time:** the same inode on the same device, born at the same nanosecond (statx
+    btime: ext4, btrfs, xfs and tmpfs keep one). A reused inode is born when it's reused,
+    after the pass that saw the old file, so a birth time is trusted only once it's older
+    than 2 s (far past the clock's granularity) when it's saved. Born at another time: another
+    file, read from 0.
+  - **its status unchanged since the last pass** (device, size, mtime and ctime, the ctime
+    older than 2 s when saved): nothing was written to it, so nothing needs reading.
+  - **its content:** the store keeps the SHA-256 of every byte the offset covers, and the
+    file's first that-many bytes must hash to it. Where there's no birth time, that rereads
+    those bytes for each file changed since the last pass.
 
   Otherwise the file is read again from 0, and since every insert is idempotent, that costs
   time, never a record. What was seen but not read of a generation that is gone is counted
   (`lost_bytes`, a lower bound). A log rewritten in place (truncated and written again on the
   same inode) is caught only if it's then shorter than the offset, as with `tail -F`; Synaps
   only appends to a log, and rotates it by rename.
+- **Errors:** a file or directory ingest can't open or list (`EACCES`, `EMFILE`, `EIO`…) is
+  an error, not a skipped file: it's counted, `last_error` says why, and it's tried again on
+  the next pass. Only symlinks, FIFOs, sockets and devices are skipped (`skipped_files`).
 - **Rollups:** the worker keeps daily rollups, so queries read a row per day, not a row per
   request.
 - **Errors:** they're counted in `telemetry.health` and never take the extension down.
