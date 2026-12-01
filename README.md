@@ -144,26 +144,35 @@ Any other top-level key is refused.
 |---|---|---|
 | A request line, without its newline | 65,536 bytes (64 KiB) | `max_request_bytes` |
 | A reply line, without its newline | 4,194,304 bytes (4 MiB) | `max_response_bytes` |
-| Requests read but not answered, per connection | 16 | `max_pending_requests` |
-| Bytes read but not answered, per connection | 1,048,576 (1 MiB) | `max_pending_bytes` |
+| Request lines read and not answered, per connection, at which reading pauses | 16 | `pause_requests` |
+| Bytes read and not answered, per connection, at which reading pauses | 262,144 (256 KiB) | `pause_bytes` |
+| Bytes read and not answered, per connection | 1,048,576 (1 MiB) | `max_pending_bytes` |
 | Connections at once | 16 | `max_connections` |
 | Work held with no progress | 30 s | `stall_ms` |
 
 synaps-desk's dash client puts today's largest reply, `telemetry.latency` over all time, at
 about 60 KB (its `dash.rs`). `telemetry.session` grows with a session's requests.
 
-- **Pipelining:** a client may send as much as it likes. From 256 KiB or 16 requests read but
-  not answered, the server stops reading that connection until it has answered them, so the
-  kernel's buffers fill and the client's writes wait. A request is worked on only once the
+- **Read and not answered** counts the request being answered, the requests waiting their
+  turn, and an unfinished line. A request is answered once its reply is handed to the socket.
+- **Pipelining:** a client may send as much as it likes. From `pause_bytes` or
+  `pause_requests` read and not answered, the server stops reading that connection until it
+  has answered some, so the kernel's buffers fill and the client's writes wait. These are
+  where reading pauses, not caps: one read can bring in more (a few KiB of small requests
+  can be hundreds), and they're all answered in turn. A request is worked on only once the
   reply before it is out, so a client that doesn't read its replies stops its own requests.
-  The bytes already in flight when reading stopped can still take a connection past
-  `max_pending_bytes`; then it gets `overloaded` as above.
+  The cap is `max_pending_bytes`: a read that takes a connection past it (bytes already in
+  flight when reading stopped) gets `overloaded` as above.
 - **Stalls:** a connection holding work that makes no progress for `stall_ms` is closed,
   without a reply: a request line left unfinished while the server reads, a reply the client
   takes none of, or a request its method doesn't answer. An idle connection, with nothing sent
   and not answered, is kept as long as the client likes.
-- **So** a server holds at most `max_connections` × (`max_pending_bytes` + one reply), about
-  80 MiB, whatever its clients do. A connection's limits don't touch any other's.
+- **So** a connection's buffers hold at most `max_pending_bytes` of requests and one reply,
+  and a server's at most `max_connections` times that: about 80 MiB of request and reply
+  payload, whatever its clients do. That's a bound on what the protocol buffers, not on the
+  process's memory: a request being decoded, a query and its result while the reply is
+  built, Bun's and the kernel's socket buffers and the rest of the extension aren't in it.
+  A connection's limits don't touch any other's.
 
 ### Versioning
 
@@ -211,8 +220,8 @@ answers for the path in each section title. `telemetry.summary` is
   "daemon": {"pid": 814, "profile": null, "daemon_version": "0.12.0", "protocol_version": 3},
   "telemetry": {"enabled": true, "why": null},
   "config_set": "off",
-  "limits": {"max_request_bytes": 65536, "max_response_bytes": 4194304, "max_pending_requests": 16,
-             "max_pending_bytes": 1048576, "max_connections": 16, "stall_ms": 30000},
+  "limits": {"max_request_bytes": 65536, "max_response_bytes": 4194304, "pause_requests": 16,
+             "pause_bytes": 262144, "max_pending_bytes": 1048576, "max_connections": 16, "stall_ms": 30000},
   "methods": ["info", "telemetry.summary", "telemetry.spend", "telemetry.agents", "telemetry.cache",
               "telemetry.latency", "telemetry.sessions", "telemetry.heatmap", "telemetry.health",
               "telemetry.session", "config.get", "config.set"]}}

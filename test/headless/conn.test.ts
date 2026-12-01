@@ -144,7 +144,7 @@ function psink(room = Infinity) {
 }
 /** The review's probe: valid telemetry.sessions requests just under the line limit (60,056 bytes). */
 const big = (id: number) => JSON.stringify({ id, method: "telemetry.sessions", params: { q: "x".repeat(60_000) } }) + "\n";
-const LIM = { maxPending: 8, pauseBytes: 128 * 1024, maxPendingBytes: 512 * 1024 };
+const LIM = { pauseRequests: 8, pauseBytes: 128 * 1024, maxPendingBytes: 512 * 1024 };
 const ids = (s: { lines(): any[] }) => s.lines().map((r) => r.id ?? r.error?.code);
 
 test("a writer that takes nothing, a transport that can't pause: valid pipelined requests are held up to the budget, then overloaded and the end", async () => {
@@ -157,7 +157,7 @@ test("a writer that takes nothing, a transport that can't pause: valid pipelined
     await tick();
     const p = c.pending();
     peak = Math.max(peak, p.bytes);
-    expect(p.requests).toBeLessThanOrEqual(LIM.maxPending);
+    expect(p.requests).toBeLessThanOrEqual(Math.ceil(LIM.maxPendingBytes / big(1).length)); // what the byte budget holds
   }
   expect(peak).toBeLessThanOrEqual(LIM.maxPendingBytes + 60_057); // the budget, plus the one read that crossed it
   expect(c.pending().bytes).toBeLessThanOrEqual(LIM.maxPendingBytes); // nothing kept from after the refusal
@@ -192,7 +192,7 @@ test("a transport that pauses: reading stops at the budget, nothing is refused, 
   expect(s.paused).toBe(false);
 });
 
-test("pipelined small requests: at most the budget's count is split off at once, the rest wait as bytes; all are answered in order", async () => {
+test("pipelined small requests: all 500 are counted, reading pauses, and all are answered in order", async () => {
   const s = psink(Infinity);
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
@@ -200,7 +200,7 @@ test("pipelined small requests: at most the budget's count is split off at once,
   const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); }, LIM);
   c.data(Buffer.from(Array.from({ length: 500 }, (_, i) => req(i + 1)).join("")));
   await tick();
-  expect(c.pending().requests).toBe(LIM.maxPending);
+  expect(c.pending().requests).toBe(500);
   expect(s.paused).toBe(true);
   release();
   for (let round = 0; round < 2_000 && s.lines().length < 500; round++) { await tick(); c.drain(); }

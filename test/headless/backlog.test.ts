@@ -11,7 +11,7 @@ import { waitFor } from "./harness.ts";
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const f of cleanup.splice(0).reverse()) try { f(); } catch {} });
 
-const LIM = { maxConnections: 3, stallMs: 600, sweepMs: 50, maxPending: 4, pauseBytes: 64 * 1024, maxPendingBytes: 256 * 1024 };
+const LIM = { maxConnections: 3, stallMs: 600, sweepMs: 50, pauseRequests: 4, pauseBytes: 64 * 1024, maxPendingBytes: 256 * 1024 };
 const MiB = 1 << 20;
 
 /** info: a short reply; big: a 1 MiB one; hold: none, ever. */

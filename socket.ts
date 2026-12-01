@@ -6,14 +6,14 @@
 // split across reads is never cut), each line answered in order, and the answer written through
 // a socket that may take only part of it until the next drain.
 //
-// What a connection may hold (LIMITS, in info.limits): one reply waiting for the client (at most
-// max_response_bytes; the next request is only worked on once it is out), at most max_pending
-// requests read but not answered, and the bytes read but not answered (those requests, an
-// unfinished line, lines not yet split off) under max_pending_bytes. From pause_bytes, or a
-// full queue, reading stops (the kernel's buffers fill and the client's writes wait) until the
-// backlog drains. A read that still takes it past max_pending_bytes (the bytes in flight when
-// reading stopped) is refused: the requests before it are answered, then `overloaded`, then
-// the end. A connection holding work that makes no progress for stall_ms is closed: a request
+// What a connection holds (LIMITS, in info.limits): one reply waiting for the client (at most
+// max_response_bytes; the next request is only worked on once it is out), and what it has read
+// but not answered: the request being answered, requests split off and waiting their turn,
+// complete lines not yet split off, and an unfinished line. pending() counts all of it. Once
+// that is pause_requests request lines or pause_bytes bytes, reading stops (the kernel's buffers
+// fill and the client's writes wait) until it drains. One read can still bring in many more
+// lines (they're counted, and answered in turn), but past max_pending_bytes it is refused: the
+// requests before it are answered, then `overloaded`, then the end. A connection holding work that makes no progress for stall_ms is closed: a request
 // line left unfinished (while we read), a reply the client takes none of, a request its method
 // doesn't answer. An idle connection, holding nothing, is kept as long as the client likes.
 // A server holds at most max_connections; one more is answered `overloaded` and closed.
@@ -30,11 +30,11 @@ export type Sink = { write(b: Uint8Array): number; end(): void; pause?(): void; 
 export type Limits = {
   /** one request line, without its newline */
   maxRequest: number;
-  /** requests read but not yet answered */
-  maxPending: number;
-  /** stop reading at this many bytes read but not answered */
+  /** stop reading at this many request lines read and not answered (and split off no more) */
+  pauseRequests: number;
+  /** stop reading at this many bytes read and not answered */
   pauseBytes: number;
-  /** past this many, the connection is refused (`overloaded`) */
+  /** past this many bytes read and not answered, the connection is refused (`overloaded`) */
   maxPendingBytes: number;
   /** a connection holding work that makes no progress for this long is closed */
   stallMs: number;
@@ -43,7 +43,7 @@ export type ServeLimits = Limits & { maxConnections: number; sweepMs: number };
 
 export const LIMITS: ServeLimits = {
   maxRequest: MAX_REQUEST_BYTES,
-  maxPending: 16,
+  pauseRequests: 16,
   pauseBytes: 256 * 1024,
   maxPendingBytes: 1024 * 1024,
   stallMs: 30_000,
@@ -59,8 +59,12 @@ export class Conn {
   private lim: Limits;
   /** Bytes read and not yet split off into `queue` (an unfinished line, or lines past its room). */
   private inBuf = Buffer.alloc(0);
+  /** The complete lines in `inBuf`. */
+  private unsplit = 0;
   private queue: (Buffer | Refusal)[] = [];
   private queuedBytes = 0;
+  /** The request being answered: its bytes, with its newline (0: none). */
+  private activeBytes = 0;
   private out = Buffer.alloc(0);
   private busy = false;
   /** No more input is read: a refusal is queued (or the peer is gone). */
@@ -82,9 +86,12 @@ export class Conn {
     this.lim = { ...LIMITS, ...(typeof limits === "number" ? { maxRequest: limits } : limits) };
   }
 
-  /** Requests read but not answered, and the bytes they and anything not yet split off hold. */
+  /** What was read and not answered: request lines (the one being answered, those split off, the
+   *  complete lines not yet split; a blank line until it's skipped) and their bytes, with any
+   *  unfinished line's. A request is answered once its reply is handed to the socket. */
   pending(): { requests: number; bytes: number } {
-    return { requests: this.queue.filter((q) => typeof q !== "string").length, bytes: this.queuedBytes + this.inBuf.length };
+    const queued = this.queue.filter((q) => typeof q !== "string").length;
+    return { requests: (this.activeBytes ? 1 : 0) + queued + this.unsplit, bytes: this.activeBytes + this.queuedBytes + this.inBuf.length };
   }
 
   data(chunk: Uint8Array) {
@@ -92,12 +99,13 @@ export class Conn {
     const t = this.now();
     const c = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     this.inBuf = this.inBuf.length ? Buffer.concat([this.inBuf, c]) : Buffer.from(c);
+    for (let i = c.indexOf(NL); i >= 0; i = c.indexOf(NL, i + 1)) this.unsplit++;
     // an unfinished line's clock starts at its first byte; a newline in this read ended the one before
     if (!this.inBuf.length || this.inBuf[this.inBuf.length - 1] === NL) this.partialSince = null;
     else if (this.partialSince === null || c.includes(NL)) this.partialSince = t;
     this.fill();
     if (this.stopped) return;
-    if (this.queuedBytes + this.inBuf.length > this.lim.maxPendingBytes) return this.refuse("overloaded");
+    if (this.pending().bytes > this.lim.maxPendingBytes) return this.refuse("overloaded");
     this.throttle();
     void this.pump();
   }
@@ -113,7 +121,7 @@ export class Conn {
     this.closed = this.stopped = true;
     this.ending = false;
     this.queue = [];
-    this.queuedBytes = 0;
+    this.queuedBytes = this.activeBytes = this.unsplit = 0;
     this.inBuf = Buffer.alloc(0);
     this.out = Buffer.alloc(0);
     this.partialSince = this.outSince = null;
@@ -134,12 +142,13 @@ export class Conn {
   /** Split complete lines off `inBuf` while the queue has room. A line over the limit, whole or
    *  still unfinished, is refused once the lines before it are queued. */
   private fill() {
-    while (!this.stopped && this.queue.length < this.lim.maxPending) {
+    while (!this.stopped && this.queue.length < this.lim.pauseRequests) {
       const nl = this.inBuf.indexOf(NL);
       if ((nl < 0 ? this.inBuf.length : nl) > this.lim.maxRequest) return this.refuse("too_large");
       if (nl < 0) return;
       this.queue.push(Buffer.from(this.inBuf.subarray(0, nl))); // a copy: the read buffer isn't kept for it
       this.queuedBytes += nl + 1;
+      this.unsplit--;
       this.inBuf = this.inBuf.subarray(nl + 1);
     }
   }
@@ -147,7 +156,8 @@ export class Conn {
   /** Stop reading while the backlog is at its budget; read again once it isn't. */
   private throttle() {
     if (this.stopped) return;
-    const full = this.queue.length >= this.lim.maxPending || this.queuedBytes + this.inBuf.length >= this.lim.pauseBytes;
+    const p = this.pending();
+    const full = p.requests >= this.lim.pauseRequests || p.bytes >= this.lim.pauseBytes;
     if (full && !this.paused) {
       this.paused = true;
       this.sink.pause?.();
@@ -163,6 +173,7 @@ export class Conn {
   private refuse(why: Refusal) {
     this.stopped = true;
     this.inBuf = Buffer.alloc(0);
+    this.unsplit = 0;
     this.partialSince = null;
     this.queue.push(why);
     void this.pump();
@@ -185,16 +196,25 @@ export class Conn {
           return;
         }
         this.queuedBytes -= raw.length + 1;
+        this.activeBytes = raw.length + 1;
         this.fill();
+        let reply: string | null = null;
+        try {
+          let text: string | null = null;
+          try { text = utf8.decode(raw); } catch { reply = errorLine(null, "bad_request", "not UTF-8"); }
+          if (text !== null) {
+            if (text.endsWith("\r")) text = text.slice(0, -1);
+            if (text.trim()) {
+              this.handlingSince = this.now();
+              reply = await this.handle(text);
+            }
+          }
+        } finally {
+          this.handlingSince = null;
+          this.activeBytes = 0;
+        }
+        if (reply !== null) this.send(reply);
         this.throttle();
-        let text: string;
-        try { text = utf8.decode(raw); } catch { this.send(errorLine(null, "bad_request", "not UTF-8")); continue; }
-        if (text.endsWith("\r")) text = text.slice(0, -1);
-        if (!text.trim()) continue;
-        this.handlingSince = this.now();
-        let reply: string;
-        try { reply = await this.handle(text); } finally { this.handlingSince = null; }
-        this.send(reply);
       }
     } finally {
       this.busy = false;

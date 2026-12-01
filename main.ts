@@ -196,7 +196,7 @@ async function start() {
       config_set: configSetOn ? "on" : "off",
       limits: {
         max_request_bytes: MAX_REQUEST_BYTES, max_response_bytes: MAX_RESPONSE_BYTES,
-        max_pending_requests: LIMITS.maxPending, max_pending_bytes: LIMITS.maxPendingBytes,
+        pause_requests: LIMITS.pauseRequests, pause_bytes: LIMITS.pauseBytes, max_pending_bytes: LIMITS.maxPendingBytes,
         max_connections: LIMITS.maxConnections, stall_ms: LIMITS.stallMs,
       },
       methods: METHOD_NAMES,
