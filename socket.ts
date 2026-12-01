@@ -90,8 +90,15 @@ export class Conn {
    *  complete lines not yet split; a blank line until it's skipped) and their bytes, with any
    *  unfinished line's. A request is answered once its reply is handed to the socket. */
   pending(): { requests: number; bytes: number } {
+    const b = this.backlog();
+    return { requests: b.active + b.queued + b.unsplit, bytes: b.bytes };
+  }
+
+  /** pending(), part by part: the request being answered (0 or 1), the requests split off and
+   *  waiting (at most pauseRequests), the complete lines not yet split, and all their bytes. */
+  backlog(): { active: number; queued: number; unsplit: number; bytes: number } {
     const queued = this.queue.filter((q) => typeof q !== "string").length;
-    return { requests: (this.activeBytes ? 1 : 0) + queued + this.unsplit, bytes: this.activeBytes + this.queuedBytes + this.inBuf.length };
+    return { active: this.activeBytes ? 1 : 0, queued, unsplit: this.unsplit, bytes: this.activeBytes + this.queuedBytes + this.inBuf.length };
   }
 
   data(chunk: Uint8Array) {

@@ -109,17 +109,17 @@ type Held = { fd: number; dev: number; offset: number; prefix: string; hash: Has
 
 /** The streamed generations ingest holds open between passes, so that no other file can be given
  *  their inodes (see the header). A worker keeps one for its life; ingestOnce without one opens
- *  and closes its own. A generation is let go when its state is dropped, or after a pass that
- *  didn't look at it (its source gone from the pass); close() lets go of all. */
+ *  and closes its own. A generation is let go after a pass that didn't hold it on (its state
+ *  dropped, its source gone from the pass), or on a failure while reading it; close() lets go
+ *  of all. */
 export class Tails {
   private held = new Map<string, Held>();
   private seen = new Set<string>();
   private key = (source: string, inode: number) => `${source}\n${inode}`;
   get(source: string, inode: number): Held | undefined { return this.held.get(this.key(source, inode)); }
-  /** Hold `h` (a held fd it replaces is closed); it counts as looked at this pass. */
+  /** Hold `h` (a new fd, or the one already held for it); it counts as looked at this pass. */
   set(source: string, inode: number, h: Held) {
-    const k = this.key(source, inode), old = this.held.get(k);
-    if (old && old.fd !== h.fd) closeQuietly(old.fd);
+    const k = this.key(source, inode);
     this.held.set(k, h);
     this.seen.add(k);
   }
@@ -292,8 +292,7 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
     if (live.has(k.inode)) continue;
     if (k.missing + 1 >= 2) {
       if (k.offset < k.size) ctx.st.lost_bytes += k.size - k.offset;
-      db.query(`DELETE FROM ingest_state WHERE source = ? AND inode = ?`).run(source, k.inode);
-      tails.drop(source, k.inode);
+      db.query(`DELETE FROM ingest_state WHERE source = ? AND inode = ?`).run(source, k.inode); // its file, if held, goes at the sweep
     } else {
       db.query(`UPDATE ingest_state SET missing = missing + 1 WHERE source = ? AND inode = ?`).run(source, k.inode);
       tails.keep(source, k.inode); // held, it can come back under another name and still be ours

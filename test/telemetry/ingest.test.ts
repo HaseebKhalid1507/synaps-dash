@@ -698,6 +698,25 @@ test("held, but cut below its offset (truncated in place): read again from 0, th
   }
 });
 
+test("held, but the store's state isn't what we hold (another writer, an older store): the store's state decides", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n");
+  const db = openDb(sb.db);
+  const tails = new Tails();
+  try {
+    ingestOnce(db, roots, { tails });
+    db.run("UPDATE ingest_state SET prefix = NULL"); // no proof: read again from 0, nothing lost
+    expect([ingestOnce(db, roots, { tails }).bad_lines, ingestOnce(db, roots, { tails }).bad_lines]).toEqual([1, 0]);
+    const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256 of nothing
+    db.run("UPDATE ingest_state SET offset = 0, prefix = ?", [empty]); // offset 0: proved, from 0
+    const st = ingestOnce(db, roots, { tails });
+    expect([st.bad_lines, st.lost_bytes]).toEqual([1, 0]);
+  } finally {
+    tails.close();
+  }
+});
+
 test("held on another device proves nothing: the file is proved by content", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);

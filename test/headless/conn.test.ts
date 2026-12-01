@@ -169,6 +169,7 @@ test("a writer that takes nothing, a transport that can't pause: valid pipelined
   expect(n).toBeLessThan(20);
   expect(s.lines().at(-1).id).toBeNull();
   expect(s.ended).toBe(true);
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
 });
 
 test("a transport that pauses: reading stops at the budget, nothing is refused, and every request is answered in order as the client reads", async () => {
@@ -219,6 +220,7 @@ test("one read of 1,000 small requests, the first held: all are counted (the one
   c.data(Buffer.from(batch));
   await tick();
   expect(c.pending()).toEqual({ requests: 1000, bytes: Buffer.byteLength(batch) });
+  expect(c.backlog()).toEqual({ active: 1, queued: 16, unsplit: 983, bytes: Buffer.byteLength(batch) }); // split off: at most 16
   expect(s.paused).toBe(true);
   release();
   let low = 1000;
@@ -232,6 +234,41 @@ test("one read of 1,000 small requests, the first held: all are counted (the one
   expect(ids(s)).toEqual(Array.from({ length: 1000 }, (_, i) => i + 1));
   expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
   expect(s.paused).toBe(false);
+});
+
+test("the request being answered counts toward the pause: 16 requests, the first held, pause reading", async () => {
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let first = true;
+  const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); });
+  c.data(Buffer.from(Array.from({ length: 15 }, (_, i) => req(i + 1)).join("")));
+  await tick();
+  expect([c.backlog().active, c.backlog().queued, s.paused]).toEqual([1, 14, false]);
+  c.data(Buffer.from(req(16)));
+  await tick();
+  expect([c.backlog().active, c.backlog().queued, s.paused]).toEqual([1, 15, true]);
+  release();
+  await settle(c, s, Infinity, 20);
+  expect(s.paused).toBe(false);
+  expect(ids(s)).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
+});
+
+test("the cap counts the request being answered: held, it and the next one are past max_pending_bytes: overloaded after them", async () => {
+  const s = psink(Infinity);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const c = new Conn(s, async (l) => { await gate; return echo(l); }, { pauseRequests: 100, pauseBytes: 1 << 30, maxPendingBytes: 100_000 });
+  c.data(Buffer.from(big(1)));
+  await tick();
+  expect(c.backlog()).toEqual({ active: 1, queued: 0, unsplit: 0, bytes: big(1).length });
+  c.data(Buffer.from(big(2))); // 120,114 bytes not answered: over the cap (the request split off is still answered)
+  await tick();
+  release();
+  await settle(c, s, Infinity, 20);
+  expect(ids(s)).toEqual([1, 2, "overloaded"]);
+  expect(s.ended).toBe(true);
+  expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
 });
 
 test("a writer that takes nothing: the first reply waits, and the 999 requests after it are counted, unanswered", async () => {
