@@ -31,7 +31,7 @@ test("no telemetry_* key carries a manifest default (unset must stay distinguish
   const keys = (manifest.extension.config as any[]).filter((e) => e.key.startsWith("telemetry"));
   expect(keys.map((e) => e.key).sort()).toEqual(["telemetry", "telemetry_db", "telemetry_host", "telemetry_sources"]);
   for (const e of keys) expect("default" in e).toBe(false);
-  expect(resolveLikeSynaps()).toEqual({ port: "7717" }); // what an unconfigured daemon receives
+  expect(resolveLikeSynaps()).toEqual({}); // what an unconfigured daemon receives
 });
 
 test("real manifest defaults: default daemon on, profile daemon OFF", () => {

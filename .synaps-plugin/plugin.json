@@ -1,7 +1,7 @@
 {
   "name": "synaps-dash",
-  "version": "0.1.0",
-  "description": "synaps·dash: a sleek browser client for the synaps session daemon. Attach to live sessions as a peer of the TUI, with an album-reactive MXC palette, smooth streaming and a full motion system.",
+  "version": "0.2.0",
+  "description": "synaps·dash: headless. Keeps the Synaps telemetry store and answers line-JSON on a 0600 Unix socket in the daemon's run dir (synaps-telemetry[-<profile>].sock): info, the telemetry queries, and the daemon config's closed key set. No HTTP, no browser UI.",
   "author": "Jawz",
   "license": "MIT",
   "extension": {
@@ -21,16 +21,9 @@
     ],
     "config": [
       {
-        "key": "port",
-        "type": "string",
-        "description": "Loopback port for the synaps·dash web UI (default 7717).",
-        "required": false,
-        "default": "7717"
-      },
-      {
         "key": "telemetry",
         "type": "string",
-        "description": "Telemetry store + /api/telemetry/* (on|off). Unset = on for the default daemon, OFF for a profile daemon (sandbox, demo…); a profile needs telemetry = on in its own config. Reads local Synaps logs read-only; nothing leaves the machine.",
+        "description": "Telemetry store and the socket's telemetry.* methods (on|off). Unset = on for the default daemon, OFF for a profile daemon (sandbox, demo…); a profile needs telemetry = on in its own config. Reads local Synaps logs read-only; nothing leaves the machine.",
         "required": false
       },
       {
@@ -49,6 +42,12 @@
         "key": "telemetry_sources",
         "type": "string",
         "description": "Extra read-only source roots, comma-separated host=path (e.g. jade=/path/to/snapshot). An entry named like telemetry_host replaces this daemon's own sources.",
+        "required": false
+      },
+      {
+        "key": "remote_config",
+        "type": "string",
+        "description": "config.set on the socket (on|off). Unset = off: the socket can't tell a caller on this machine from one forwarded over SSH, so it writes the daemon's config only when this is on. config.get works either way.",
         "required": false
       }
     ]
