@@ -2,7 +2,8 @@
 // by the file's birth time, by its status unchanged since the last pass, or by its content. A
 // file ingest can't open or list is an error, never a skipped special file. A file cut while its
 // proof reads it is never proved by bytes it no longer holds.
-import { test, expect, afterEach } from "bun:test";
+import { test, expect, afterEach, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, statSync, statfsSync, chmodSync, rmSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, utimesSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -354,31 +355,107 @@ test("a directory ingest may not list (EACCES) is an error, and nothing under it
   expect([first.errors, ingestOnce(db, roots).errors]).toEqual([0, 0]);
 });
 
-test("logs ingest can't reach for two passes (their directory unlistable, then a file unopenable): errors, and no state ages out; once they can be read, nothing is read again", () => {
+/** Every saved offset, exactly. */
+const saved = (db: any) => db.query("SELECT source, inode, offset, size, missing FROM ingest_state ORDER BY source, inode").all() as any[];
+const skips = (db: any) => [Number(meta(db, "skipped_special")), Number(meta(db, "count_skipped"))];
+const proved = (st: { by_birth: number; by_stamp: number; by_content: number }) => st.by_birth + st.by_stamp + st.by_content;
+
+test("logs ingest can't reach for two passes (their directory unlistable, or listable and not searchable, or not a directory; a file unopenable): errors, no state ages out, nothing counts lost; once they can be read, nothing is read again", () => {
   if (process.getuid?.() === 0) return console.log("(root reads anything: EACCES can't be tested)");
   sb = sandbox();
   const roots = [resolveRoot("bella", sb.bella)];
   const db = openDb(sb.db);
   ingestOnce(db, roots);
-  const states = () => (db.query("SELECT source, inode, offset, missing FROM ingest_state ORDER BY source, inode").all() as any[]);
-  const before = states();
+  const before = saved(db), skipped = skips(db);
   expect(before.length).toBeGreaterThanOrEqual(3); // api-log, .1, request-trace
+  expect(before.some((s) => s.offset < s.size)).toBe(true); // an unfinished line: had they aged out, it would count lost
   const cache = join(sb.bella, "cache");
-  for (const [what, shut, open] of [
-    ["the cache directory", () => chmodSync(cache, 0o000), () => chmodSync(cache, 0o755)],
-    ["the api-log", () => chmodSync(join(cache, "api-log.jsonl"), 0o000), () => chmodSync(join(cache, "api-log.jsonl"), 0o644)],
+  for (const [what, code, shut, open] of [
+    ["the cache directory unlistable (0000)", "EACCES", () => chmodSync(cache, 0o000), () => chmodSync(cache, 0o755)],
+    ["the cache directory listable, not searchable (0444)", "EACCES", () => chmodSync(cache, 0o444), () => chmodSync(cache, 0o755)],
+    ["a file where the cache directory was", "ENOTDIR", () => { renameSync(cache, cache + ".away"); writeFileSync(cache, "not a directory"); }, () => { rmSync(cache); renameSync(cache + ".away", cache); }],
+    ["the api-log", "EACCES", () => chmodSync(join(cache, "api-log.jsonl"), 0o000), () => chmodSync(join(cache, "api-log.jsonl"), 0o644)],
   ] as const) {
     shut();
     try {
       for (let i = 0; i < 2; i++) {
         const st = ingestOnce(db, roots);
-        expect([what, st.errors > 0, st.lost_bytes]).toEqual([what, true, 0]);
+        expect([what, st.errors > 0, String(meta(db, "last_error")).includes(code), st.lost_bytes, skips(db)]).toEqual([what, true, true, 0, skipped]);
       }
-      expect(states()).toEqual(before);
+      expect([what, saved(db)]).toEqual([what, before]);
     } finally {
       open();
     }
     const back = ingestOnce(db, roots);
-    expect([what, back.errors, back.requests, back.traces, back.bad_lines, back.lost_bytes]).toEqual([what, 0, 0, 0, 0, 0]);
+    expect([what, back.errors, back.requests, back.traces, back.bad_lines, back.lost_bytes, proved(back)]).toEqual([what, 0, 0, 0, 0, 0, before.length]);
+  }
+  expect(Number(meta(db, "lost_bytes"))).toBe(0);
+});
+
+test("an I/O error on a log, identifying it (its status, before it counts as seen) or reading it, for two passes: reported, no state ages out, nothing counts lost; once it clears, it carries on from its offset", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(301) + trace(302) + '{"unfinish'); // ten bytes of an unfinished line
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots, FAST).traces).toBe(2);
+  const before = saved(db);
+  expect(before.map((s) => s.size - s.offset)).toEqual([10]);
+  const isX = (fd: number) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === x; } catch { return false; } };
+  const eio = (call: string) => Object.assign(new Error(`EIO: i/o error, ${call}`), { code: "EIO", errno: -5, syscall: call });
+  const fstat = fs.fstatSync, read = fs.readSync;
+  for (const [what, inject] of [
+    // the bigint fstat after the open (its own fstat passes): the file isn't known as seen yet
+    ["its status", () => spyOn(fs, "fstatSync").mockImplementation(((fd: number, o?: any) => { if (o?.bigint && isX(fd)) throw eio("fstat"); return fstat(fd, o); }) as any)],
+    ["a read", () => spyOn(fs, "readSync").mockImplementation(((fd: number, ...a: any[]) => { if (isX(fd)) throw eio("read"); return (read as any)(fd, ...a); }) as any)],
+  ] as const) {
+    const spy = inject();
+    try {
+      for (let i = 0; i < 2; i++) {
+        const st = ingestOnce(db, roots, FAST);
+        expect([what, st.errors, String(meta(db, "last_error")).includes("EIO"), st.lost_bytes, st.traces]).toEqual([what, 1, true, 0, 0]);
+      }
+      expect([what, saved(db)]).toEqual([what, before]);
+    } finally {
+      spy.mockRestore();
+    }
+    const back = ingestOnce(db, roots, FAST);
+    expect([what, back.errors, back.traces, back.lost_bytes, proved(back)]).toEqual([what, 0, 0, 0, 1]);
+    expect([what, saved(db)]).toEqual([what, before]);
+  }
+  appendFileSync(x, 'ed":1}\n' + trace(303));
+  const last = ingestOnce(db, roots, FAST);
+  expect([last.errors, last.traces, last.bad_lines, last.lost_bytes, proved(last)]).toEqual([0, 1, 1, 0, 1]);
+  expect(Number(meta(db, "lost_bytes"))).toBe(0);
+});
+
+test("a home root whose layout can't be told when the extension starts (the home listable, not searchable; or no ~/.synaps-cli and ~/.cache shut) is an error on each pass, never another layout: once it can be, its logs carry on from their offsets", () => {
+  if (process.getuid?.() === 0) return console.log("(root reads anything: EACCES can't be tested)");
+  for (const [what, cli, shut] of [["the home 0444", true, ""], ["~/.cache 0000, no ~/.synaps-cli", false, ".cache"]] as const) {
+    sb?.done();
+    sb = sandbox();
+    const home = join(sb.dir, "home"), dir = join(home, shut);
+    if (cli) mkdirSync(join(home, ".synaps-cli"), { recursive: true });
+    mkdirSync(join(home, ".cache", "synaps"), { recursive: true });
+    const x = join(home, ".cache", "synaps", "request-trace.jsonl");
+    writeFileSync(x, trace(401) + trace(402) + '{"unfinish');
+    const db = openDb(sb.db);
+    expect([what, ingestOnce(db, [resolveRoot("bella", home)], FAST).traces]).toEqual([what, 2]);
+    const before = saved(db);
+    chmodSync(dir, shut ? 0o000 : 0o444);
+    let roots: ReturnType<typeof resolveRoot>[];
+    try {
+      roots = [resolveRoot("bella", home)]; // the extension (re)starting now
+      for (let i = 0; i < 2; i++) {
+        const st = ingestOnce(db, roots, FAST);
+        expect([what, st.errors > 0, String(meta(db, "last_error")).includes("EACCES"), st.lost_bytes, st.pruned]).toEqual([what, true, true, 0, 0]);
+      }
+      expect([what, saved(db)]).toEqual([what, before]);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    appendFileSync(x, 'ed":1}\n' + trace(403));
+    const back = ingestOnce(db, roots, FAST);
+    expect([what, back.errors, back.traces, back.lost_bytes, proved(back)]).toEqual([what, 0, 1, 0, 1]);
+    db.close();
   }
 });

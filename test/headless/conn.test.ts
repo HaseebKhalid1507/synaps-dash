@@ -551,3 +551,117 @@ test("at the boundary: of a read past the cap, a line that exactly fills the roo
     expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
   }
 });
+
+// ── past the cap, every whole request that fits is kept and answered (review round 4) ──
+
+const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+const small = (a: number, b: number) => range(a, b).map((i) => req(i)).join("");
+/** A handler that records every id it's given, holds id 0 until released (if `hold`), and
+ *  keeps the most the connection held while it ran. */
+function recorder(hold: boolean) {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const r = {
+    seen: [] as unknown[], peak: 0, conn: null as Conn | null, release: () => release(),
+    handle: async (l: string) => {
+      const id = JSON.parse(l).id;
+      r.seen.push(id);
+      r.peak = Math.max(r.peak, r.conn!.pending().bytes);
+      if (hold && id === 0) await gate;
+      return echo(l);
+    },
+  };
+  return r;
+}
+const EMPTY = { active: 0, queued: 0, unsplit: 0, bytes: 0 };
+
+for (const how of ["a held handler", "a writer that takes nothing"] as const) {
+  test(`default limits, ${how}: a full queue and whole lines not yet split from an earlier read, then a read past the cap: every whole request is answered once, in order, then one overloaded`, async () => {
+    const held = how === "a held handler";
+    const h = recorder(held);
+    const s = psink(held ? Infinity : 0);
+    const c = (h.conn = new Conn(s, h.handle));
+    c.data(Buffer.from(req(0)));
+    await tick();
+    c.data(Buffer.from(small(1, 20)));
+    await tick();
+    const first = held ? req(0).length : 0; // held: being answered; else answered, its reply waiting
+    expect(c.backlog()).toEqual({ active: held ? 1 : 0, queued: 16, unsplit: 4, bytes: first + small(1, 20).length });
+    // 40 more, then 16 of the largest requests: 15 of them fit, the last doesn't
+    const read = small(21, 60) + range(61, 76).map((i) => sized(i)).join("");
+    c.data(Buffer.from(read));
+    const kept = first + small(1, 60).length + 15 * sized(61).length;
+    expect(c.backlog()).toEqual({ active: held ? 1 : 0, queued: 16, unsplit: 44 + 15, bytes: kept });
+    expect(kept).toBeLessThanOrEqual(LIMITS.maxPendingBytes);
+    expect(kept + sized(76).length).toBeGreaterThan(LIMITS.maxPendingBytes);
+    expect(s.paused).toBe(true); // at 21 requests, before that read: reading stopped
+    c.data(Buffer.from(req(77))); // already read when reading stopped, past the cap: dropped
+    h.release();
+    s.room = Infinity;
+    await settle(c, s, Infinity, 20);
+    expect(h.seen).toEqual(range(0, 75));
+    expect(ids(s)).toEqual([...range(0, 75), "overloaded"]);
+    expect(s.paused).toBe(true); // never read again
+    expect(h.peak).toBeLessThanOrEqual(LIMITS.maxPendingBytes);
+    expect(s.ended).toBe(true);
+    expect(c.backlog()).toEqual(EMPTY);
+  });
+}
+
+test("default limits: one read past the cap with 40 small requests, a line over the request limit, then 10 more: the 40 are answered in order, then too_large (only), then the end", async () => {
+  const h = recorder(true);
+  const s = psink(Infinity);
+  const c = (h.conn = new Conn(s, h.handle));
+  c.data(Buffer.from(req(0)));
+  await tick();
+  const over = JSON.stringify({ id: 999, method: "info", params: { q: "x".repeat(MAX_REQUEST_BYTES) } }) + "\n";
+  const read = small(1, 40) + over + small(41, 50);
+  c.data(Buffer.from(read + " ".repeat(LIMITS.maxPendingBytes)));
+  expect(c.backlog()).toEqual({ active: 1, queued: 16, unsplit: 24 + 1 + 10, bytes: req(0).length + read.length });
+  h.release();
+  await settle(c, s, Infinity, 20);
+  expect(h.seen).toEqual(range(0, 40));
+  expect(ids(s)).toEqual([...range(0, 40), "too_large"]);
+  expect(s.ended).toBe(true);
+  expect(c.backlog()).toEqual(EMPTY);
+});
+
+/** A valid `info` request padded to 30 bytes with its newline. */
+const r30 = (id: number) => { const r = JSON.stringify({ id, method: "info" }); return r + " ".repeat(29 - r.length) + "\n"; };
+
+test("a cap of 300, pause_requests 2, the first of five 30-byte requests held: a read past the cap keeps the queue, the lines not yet split, and the new whole lines that fit (to exactly 300), then overloaded", async () => {
+  expect([r30(0).length, r30(12).length]).toEqual([30, 30]);
+  const h = recorder(true);
+  const s = psink(Infinity);
+  const c = (h.conn = new Conn(s, h.handle, { pauseRequests: 2, pauseBytes: 1 << 30, maxPendingBytes: 300 }));
+  c.data(Buffer.from(range(0, 4).map(r30).join("")));
+  await tick();
+  expect(c.backlog()).toEqual({ active: 1, queued: 2, unsplit: 2, bytes: 150 });
+  c.data(Buffer.from(range(5, 12).map(r30).join("") + "x".repeat(200))); // of the 10 lines not split, 7 fit the room (210)
+  expect(c.backlog()).toEqual({ active: 1, queued: 2, unsplit: 7, bytes: 300 });
+  h.release();
+  await settle(c, s, Infinity, 20);
+  expect(h.seen).toEqual(range(0, 9));
+  expect(ids(s)).toEqual([...range(0, 9), "overloaded"]);
+  expect(h.peak).toBeLessThanOrEqual(300);
+  expect(c.backlog()).toEqual(EMPTY);
+});
+
+test("draining what a read past the cap kept, the writer taking a little at a time, isn't a stall: the unfinished line it refused has no clock", async () => {
+  let now = 0;
+  const s = psink(0);
+  const c = new Conn(s, echo, { pauseRequests: 2, pauseBytes: 1 << 30, maxPendingBytes: 300, stallMs: 1_000 }, () => now);
+  c.data(Buffer.from(r30(0)));
+  await tick(); // answered: its reply waits for the writer
+  c.data(Buffer.from(range(1, 4).map(r30).join("") + "x".repeat(250)));
+  expect(c.backlog()).toEqual({ active: 0, queued: 2, unsplit: 2, bytes: 120 });
+  for (let i = 0; i < 200 && !s.ended; i++) {
+    now += 400; // the drain takes 80 s of the clock, progress every 0.4 s
+    s.room = 10;
+    c.drain();
+    await tick();
+    expect(c.stalled()).toBeNull();
+  }
+  expect(ids(s)).toEqual([...range(0, 4), "overloaded"]);
+  expect(s.ended).toBe(true);
+});
