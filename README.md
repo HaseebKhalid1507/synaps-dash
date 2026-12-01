@@ -337,7 +337,9 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
 
 **How it ingests:**
 - **The loop:** ingest runs every 5 s in a worker thread, so the extension never waits on it,
-  and a watchdog replaces the worker if it goes quiet.
+  and a watchdog replaces the worker if it goes quiet. A replaced worker's open logs (see
+  "Generations") stay open until the extension stops: one file per log generation it tracked,
+  each time.
 - **Logs:** each log is tailed from a saved byte offset per (file, inode). Synaps rotates by
   rename, so a rotated generation is finished from where it left off and the fresh file is
   read from 0.

@@ -13,9 +13,10 @@
 // that is pause_requests request lines or pause_bytes bytes, reading stops (the kernel's buffers
 // fill and the client's writes wait) until it drains. One read can still bring in many more
 // lines (they're counted, and answered in turn), but past max_pending_bytes it is refused: the
-// requests before it are answered, then `overloaded`, then the end. A connection holding work that makes no progress for stall_ms is closed: a request
-// line left unfinished (while we read), a reply the client takes none of, a request its method
-// doesn't answer. An idle connection, holding nothing, is kept as long as the client likes.
+// requests before it are answered, then `overloaded`, then the end. A connection holding work
+// that makes no progress for stall_ms is closed: a request line left unfinished (while we
+// read), a reply the client takes none of, a request its method doesn't answer. An idle
+// connection, holding nothing, is kept as long as the client likes.
 // A server holds at most max_connections; one more is answered `overloaded` and closed.
 
 import { lstatSync, unlinkSync, linkSync, renameSync, openSync, closeSync, readdirSync, constants } from "node:fs";
