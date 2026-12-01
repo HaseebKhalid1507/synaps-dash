@@ -399,6 +399,23 @@ test("state from before generation fingerprints (an upgraded store) is not trust
   expect([next.traces, next.bad_lines]).toEqual([0, 0]); // fingerprinted now: continued, not re-read
 });
 
+test("the window spans whole records: records that end alike (no provider id, as codex traces) are told apart", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const bare = (n: number) => trace(n).replace(`"provider_request_id":"req_p${n}",`, `"provider_request_id":null,`);
+  expect(bare(101).slice(-120)).toBe(bare(103).slice(-120)); // the same last 120 bytes
+  expect(bare(101).slice(0, 64)).toBe(bare(103).slice(0, 64));
+  expect(bare(101).length).toBe(bare(103).length);
+  writeFileSync(x, bare(101));
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  const old = statSync(x).ino;
+  newGeneration(x, bare(103));
+  reuse(db, old, x);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  expect((db.query("SELECT local_request_id FROM traces ORDER BY local_request_id").all() as any[]).map((r) => r.local_request_id)).toEqual(["req-1-101", "req-1-103"]);
+});
+
 test("both ends must match: a generation that differs only in its first record (beyond the 4 KiB window) is read again", () => {
   sb = sandbox();
   const { roots, x } = traceRoot(sb.dir);
