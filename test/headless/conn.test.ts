@@ -361,3 +361,35 @@ test("config.set asks the gate first: off never reaches the writer; on passes th
   const refused = deps({ configSetOn: () => true, configSet: async () => { throw new Fail("conflict", "locked"); } });
   expect(JSON.parse(await dispatch(JSON.stringify({ id: 3, method: "config.set", params: { key: "thinking", value: "low" } }), refused))).toEqual({ id: 3, error: { code: "conflict", message: "locked" } });
 });
+
+test("a param value the method refuses is bad_params whatever the method's state: telemetry off or on, config.set off or on", async () => {
+  const q = new Proxy({}, { get: (_t, k) => () => { throw new Error(`query ${String(k)} reached with a refused param`); } });
+  const refused: [string, Record<string, unknown>][] = [
+    ["telemetry.summary", { host: "bad/host" }],
+    ["telemetry.spend", { group: "nonsense" }],
+    ["telemetry.spend", { bucket: "week" }],
+    ["telemetry.sessions", { sort: "nope" }],
+    ["telemetry.latency", { model: "has space" }],
+    ["config.set", { key: "provider.openai.key", value: "sk-x" }],
+    ["config.set", { key: "thinking", value: "loud" }],
+    ["config.set", { key: "disabled_plugins", value: "a, synaps-dash" }],
+  ];
+  for (const on of [false, true]) {
+    const d = deps({
+      telemetry: () => ({ q: on ? (q as any) : null, why: "telemetry is disabled" }),
+      configSetOn: () => on,
+      configSet: async () => { throw new Error("the writer reached with a refused param"); },
+    });
+    for (const [method, params] of refused) {
+      const r = JSON.parse(await dispatch(JSON.stringify({ id: 1, method, params }), d));
+      expect([on, method, params, r.error?.code]).toEqual([on, method, params, "bad_params"]);
+    }
+  }
+  // valid params still get the method's state
+  const off = deps({ telemetry: () => ({ q: null, why: "telemetry is disabled" }) });
+  const st = async (method: string, params: unknown) => JSON.parse(await dispatch(JSON.stringify({ id: 1, method, params }), off)).error?.code;
+  expect(await st("telemetry.spend", { group: "role", bucket: "day", host: "jade" })).toBe("unavailable");
+  expect(await st("telemetry.sessions", { sort: "updated", q: "x" })).toBe("unavailable");
+  expect(await st("config.set", { key: "thinking", value: "low" })).toBe("config_set_off");
+  expect(await st("config.set", { key: "favorite_models", value: null })).toBe("config_set_off");
+});
