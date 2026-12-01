@@ -18,7 +18,7 @@
 // doesn't answer. An idle connection, holding nothing, is kept as long as the client likes.
 // A server holds at most max_connections; one more is answered `overloaded` and closed.
 
-import { lstatSync, unlinkSync, linkSync, renameSync, openSync, closeSync, constants } from "node:fs";
+import { lstatSync, unlinkSync, linkSync, renameSync, openSync, closeSync, readdirSync, constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { libcFlock, LOCK_EX, LOCK_NB } from "./flock.ts";
 import { errorLine, MAX_REQUEST_BYTES } from "./protocol.ts";
@@ -230,13 +230,18 @@ export class PathTaken extends Error {}
 
 /** The right to serve at `path`: an exclusive flock on `<path>.lock`, held from the claim to the
  *  server's stop (or the process's end: the kernel drops the lock with it). `stale` is the dead
- *  socket the claim found at the path, by identity: serve() may replace that one and no other. */
-export type Owner = { path: string; stale: { dev: number; ino: number } | null; release(): void };
+ *  socket the claim found at the path, pinned (see claim): serve() may replace that one and no
+ *  other. */
+export type Owner = { path: string; stale: { dev: number; ino: number; pin: string } | null; release(): void };
 
 const lstatOrNull = (p: string) => {
   try { return lstatSync(p); } catch (e: any) { if (e?.code === "ENOENT") return null; throw e; }
 };
 const same = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) => a.dev === b.dev && a.ino === b.ino;
+const nonce = () => `${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
+/** The private names a holder of the lock gives sockets beside `base`: the temporary bind
+ *  (`.<base>.<pid>.<nonce>`) and the pin (`.<base>.pin.<pid>.<nonce>`). */
+const scratch = (base: string) => new RegExp(`^\\.${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.(pin\\.)?\\d+\\.[a-z0-9]+$`);
 
 /** The run dir holds the socket's name: only a real directory of ours that nobody else can enter
  *  keeps that name ours (Synaps makes it 0700). */
@@ -262,9 +267,16 @@ async function probe(path: string): Promise<"live" | "dead"> {
 
 /** Own `path`, or throw PathTaken. Under the lock: absent is free; a socket nobody answers on (a
  *  dead process's) is free to replace, if the path still names that very socket after the probe;
- *  a socket someone answers on, or anything that isn't a socket, is left alone. */
+ *  a socket someone answers on, or anything that isn't a socket, is left alone.
+ *
+ *  "That very socket": the probe takes time, and a dead socket's inode, once unlinked, is free
+ *  for the next file the filesystem creates (ext4 hands it straight back), so the same (dev,
+ *  ino) afterwards proves nothing by itself. So before probing, the claim pins the socket with a
+ *  second, private name (a hard link): while the pin exists the inode can't be freed, and the
+ *  path naming the pinned inode after the probe is the same socket. serve() drops the pin. */
 export async function claim(path: string): Promise<Owner> {
-  checkPrivate(dirname(path));
+  const dir = dirname(path), base = basename(path);
+  checkPrivate(dir);
   const flock = libcFlock();
   if (!flock) throw new PathTaken(`cannot lock ${path}.lock (no flock on this system): not serving`);
   const fd = openSync(path + ".lock", constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_CLOEXEC, 0o600);
@@ -272,17 +284,26 @@ export async function claim(path: string): Promise<Owner> {
     closeSync(fd);
     throw new PathTaken(`${path} is already served by another instance (it holds ${path}.lock): not serving`);
   }
-  let held = true;
-  const release = () => { if (held) { held = false; try { closeSync(fd); } catch {} } }; // closing drops the lock
+  let held = true, pin: string | null = null;
+  const unpin = () => { if (pin) { try { unlinkSync(pin); } catch {} pin = null; } };
+  const release = () => { unpin(); if (held) { held = false; try { closeSync(fd); } catch {} } }; // closing drops the lock
   try {
+    // only a holder of the lock names sockets this way: any there now is a dead holder's leftover
+    for (const n of readdirSync(dir)) if (scratch(base).test(n)) try { if (lstatSync(join(dir, n)).isSocket()) unlinkSync(join(dir, n)); } catch {}
     for (let look = 0; look < 5; look++) {
+      unpin();
       const st = lstatOrNull(path);
       if (!st) return { path, stale: null, release };
       if (!st.isSocket()) throw new PathTaken(`${path} exists and is not a socket: left alone, not serving`);
+      const name = join(dir, `.${base}.pin.${nonce()}`);
+      try { linkSync(path, name); } catch (e: any) { if (e?.code === "ENOENT") continue; throw e; }
+      pin = name;
+      const pinned = lstatSync(pin);
+      if (!same(pinned, st)) continue; // replaced between the look and the pin: look again
       if ((await probe(path)) === "live") throw new PathTaken(`${path} is already served by another live process: not serving`);
-      // the probe answered for the socket it reached, then: is that still what the path names?
+      // the probe answered for the socket it reached: is the pinned one still what the path names?
       const now = lstatOrNull(path);
-      if (now && now.isSocket() && same(now, st)) return { path, stale: { dev: st.dev, ino: st.ino }, release };
+      if (now && same(now, pinned)) return { path, stale: { dev: pinned.dev, ino: pinned.ino, pin }, release };
       // replaced (or removed) while we probed: look again at what is there now
     }
     throw new PathTaken(`${path} keeps changing: not serving`);
@@ -304,7 +325,7 @@ export function serve(owner: Owner, handle: (line: string) => Promise<string>, l
   const lim: ServeLimits = { ...LIMITS, ...limits };
   type Sock = Parameters<NonNullable<Parameters<typeof Bun.listen<Conn | null>>[0]["socket"]["open"]>>[0];
   const conns = new Set<Sock>();
-  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Math.random().toString(36).slice(2, 10)}`);
+  const tmp = join(dirname(path), `.${basename(path)}.${nonce()}`);
   const old = process.umask(0o177);
   let server: ReturnType<typeof Bun.listen<Conn | null>>;
   try {
@@ -344,8 +365,9 @@ export function serve(owner: Owner, handle: (line: string) => Promise<string>, l
         throw e;
       }
       unlinkSync(tmp);
-    } else if (owner.stale && cur.isSocket() && same(cur, owner.stale)) {
+    } else if (owner.stale && same(cur, owner.stale)) { // still the pinned dead socket
       renameSync(tmp, path);
+      try { unlinkSync(owner.stale.pin); } catch {}
     } else {
       throw new PathTaken(`${path} changed after it was claimed: left alone, not serving`);
     }

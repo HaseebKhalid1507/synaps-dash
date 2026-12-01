@@ -2,20 +2,25 @@
 // through the bind to the end of its life, and cleanup that only ever removes its own socket.
 // Driven in-process on throwaway paths; the end-to-end lifecycle is in socket.test.ts.
 import { test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, symlinkSync, unlinkSync, linkSync, lstatSync, readlinkSync, chmodSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readFileSync, symlinkSync, unlinkSync, linkSync, lstatSync, readlinkSync, chmodSync, statfsSync, readdirSync } from "node:fs";
+import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { claim, serve, PathTaken, type Owner } from "../../socket.ts";
 import { waitFor } from "./harness.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-/** A run dir as Synaps makes it: 0700, ours. */
-function runDir(): string {
-  const d = mkdtempSync(join(tmpdir(), "synaps-dash-own-"));
+/** A run dir as Synaps makes it: 0700, ours (in TMPDIR, or under `parent`). */
+function runDir(parent = tmpdir()): string {
+  mkdirSync(parent, { recursive: true });
+  const d = mkdtempSync(join(parent, "synaps-dash-own-"));
   dirs.push(d);
   return d;
 }
+// The checkout's filesystem as well as TMPDIR (tmpfs here): ext4 gives a freed inode straight to
+// the next file created, a socket included.
+const DISK = join(import.meta.dir, "..", "..", ".test-disk");
+const EXT4 = 0xef53;
 const log = () => {};
 const info = async (line: string) => JSON.stringify({ id: JSON.parse(line).id, result: "ours" });
 
@@ -70,8 +75,19 @@ test("the stale check across its async boundary: a regular file, a dangling syml
     ["a dangling symlink", (p) => symlinkSync(p + ".nowhere", p), async (p) => expect(readlinkSync(p)).toBe(p + ".nowhere")],
     ["a live listener", (p) => { const l = stranger(p); return () => l.stop(true); }, async (p) => expect(await ask(p)).toBe("stranger")],
   ];
-  for (const [what, put, intact] of replacements) {
-    const p = join(runDir(), "synaps-telemetry.sock");
+  // On ext4 the scenario is real: unlink a dead socket, bind a listener at its path, and the
+  // listener has the dead one's inode. A (dev, ino) taken before the probe proves nothing then.
+  const d0 = runDir(DISK);
+  if (statfsSync(d0).type === EXT4) {
+    const p = join(d0, "x.sock");
+    deadSocket(p);
+    const before = lstatSync(p).ino;
+    unlinkSync(p);
+    const l = stranger(p);
+    try { expect(lstatSync(p).ino).toBe(before); } finally { l.stop(true); }
+  }
+  for (const [parent, what, put, intact] of replacements.flatMap((r) => [tmpdir(), DISK].map((parent) => [parent, ...r] as const))) {
+    const p = join(runDir(parent), "synaps-telemetry.sock");
     deadSocket(p);
     const h = holdProbe();
     let undo: (() => void) | void;
@@ -82,8 +98,9 @@ test("the stale check across its async boundary: a regular file, a dangling syml
       undo = put(p);
       h.release();
       const r = await claiming;
-      expect([what, r instanceof PathTaken]).toEqual([what, true]);
+      expect([parent, what, r instanceof PathTaken]).toEqual([parent, what, true]);
       await intact(p);
+      expect(readdirSync(dirname(p)).filter((n) => n.includes(".pin."))).toEqual([]); // the pin is gone
     } finally {
       h.restore();
       undo?.();
@@ -174,6 +191,17 @@ test("ownership lasts the server's life and ends with its process: a second clai
     const s = serve(await claim(p), info, log);
     try { expect(JSON.parse(await ask(p)).result).toBe("ours"); } finally { s.stop(); }
   } finally { child.kill(9); }
+});
+
+test("under the lock, an earlier holder's leftovers (a temporary bind, a pin) are cleared; other names are not", async () => {
+  const d = runDir();
+  const p = join(d, "synaps-telemetry.sock");
+  for (const n of [".synaps-telemetry.sock.4242.abc123", ".synaps-telemetry.sock.pin.4242.def456", ".synaps-telemetry-x.sock.4242.abc123"]) deadSocket(join(d, n));
+  writeFileSync(join(d, ".synaps-telemetry.sock.4243.notasocket"), "keep");
+  const s = serve(await claim(p), info, log);
+  try {
+    expect(readdirSync(d).sort()).toEqual([".synaps-telemetry-x.sock.4242.abc123", ".synaps-telemetry.sock.4243.notasocket", "synaps-telemetry.sock", "synaps-telemetry.sock.lock"]);
+  } finally { s.stop(); }
 });
 
 test("the run dir must be private: one that others can enter, or a symlink, is refused and nothing is created in it", async () => {
