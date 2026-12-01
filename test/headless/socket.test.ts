@@ -195,6 +195,10 @@ describe("the default daemon's socket", () => {
       '{"id":5,"method":"info","params":[]}',
       '{"id":6,"method":"info","params":"x"}',
       '{"id":"ok","method":"info","params":null}',
+      '{"id":7,"method":"toString"}',
+      '{"id":8,"method":"constructor"}',
+      '{"id":9,"method":"__proto__"}',
+      '{"id":10,"method":"hasOwnProperty"}',
     ];
     const { lines } = await exchange(e.sock, [raw.join("\n") + "\n"], raw.length);
     const got = lines.map((l) => JSON.parse(l)).map((r) => [r.id, r.error?.code ?? "ok"]);
@@ -203,6 +207,8 @@ describe("the default daemon's socket", () => {
       [null, "bad_request"], [null, "bad_request"], [null, "bad_request"], [null, "bad_request"],
       [1, "bad_request"], [2, "bad_request"], [3, "bad_request"], [4, "unknown_method"],
       [5, "bad_request"], [6, "bad_request"], ["ok", "ok"],
+      // a name every object inherits is no method
+      [7, "unknown_method"], [8, "unknown_method"], [9, "unknown_method"], [10, "unknown_method"],
     ]);
   });
 
@@ -356,8 +362,30 @@ describe("the socket's name, life and neighbours", () => {
         expect([m, r.id, r.error?.code]).toEqual([m, m, "unavailable"]);
         expect(r.error.message).toContain("disabled");
       }
+      // a malformed request is malformed whatever the state: params are checked first
+      for (const [m, params] of [["telemetry.summary", { from: -1 }], ["telemetry.sessions", { limit: "5" }], ["telemetry.session", {}]] as const) {
+        const r = await rpc(e.sock, m, params, "b");
+        expect([m, params, r.error?.code]).toEqual([m, params, "bad_params"]);
+      }
       expect((await rpc(e.sock, "info")).result.telemetry.enabled).toBe(false);
       expect((await rpc(e.sock, "config.get")).result.values).toBeDefined();
+    } finally { await e.stop(); h.done(); }
+  }, SLOW);
+
+  test("other daemons registered, its own registering late: the socket is its own daemon's, not the first one found", async () => {
+    const h = home();
+    // two neighbours (alive, but not this extension's parent), as on a machine running a
+    // default and a profile daemon; the parent registers 800 ms after spawning the extension
+    for (const [file, profile] of [["daemon.json", null], ["daemon-other.json", "other"]] as const) {
+      writeFileSync(join(h.run, file), JSON.stringify({ protocol_version: 3, daemon_version: "0.12.0-other", profile, pid: process.pid }));
+    }
+    const e = await startExtension(h, { profile: "mine", config: { telemetry: "off" }, registerAfterMs: 800 });
+    try {
+      expect(e.sock).toBe(sockPath(h, "mine"));
+      const i = (await rpc(e.sock, "info")).result;
+      expect([i.daemon.pid, i.daemon.profile, i.daemon.daemon_version]).toEqual([e.daemonPid, "mine", "0.12.0-fake"]);
+      expect(existsSync(sockPath(h))).toBe(false);
+      expect(existsSync(sockPath(h, "other"))).toBe(false);
     } finally { await e.stop(); h.done(); }
   }, SLOW);
 

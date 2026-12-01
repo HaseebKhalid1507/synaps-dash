@@ -9,8 +9,9 @@ import { dispatch, Fail, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, type Deps } from
 /** A socket that takes at most `room` bytes until the next drain, like a full kernel buffer. */
 function sink(room = Infinity) {
   const s = {
-    room, got: Buffer.alloc(0), ended: false,
+    room, got: Buffer.alloc(0), ended: false, late: 0,
     write(b: Uint8Array) {
+      if (s.ended) { s.late += b.length; return 0; } // an ended socket takes nothing more
       const n = Math.min(b.length, s.room);
       s.room -= n;
       s.got = Buffer.concat([s.got, Buffer.from(b.subarray(0, n))]);
@@ -90,6 +91,34 @@ test("a line over the limit: earlier requests are answered first, then too_large
   expect(got.map((r) => [r.id, r.error?.code ?? "ok"])).toEqual([[1, "ok"], [null, "too_large"]]);
   expect(got[1].error.message).toContain(String(100));
   expect(s.ended).toBe(true);
+  expect(s.late).toBe(0); // nothing was still waiting when it ended
+});
+
+test("a line of exactly the limit is a request; one byte more is too large", async () => {
+  const got: string[] = [];
+  for (const extra of [0, 1]) {
+    const s = sink();
+    const c = new Conn(s, echo, 100);
+    const bare = JSON.stringify({ id: 1, method: "info", params: { pad: "" } });
+    const line = JSON.stringify({ id: 1, method: "info", params: { pad: "x".repeat(100 - bare.length + extra) } });
+    expect(Buffer.byteLength(line)).toBe(100 + extra);
+    c.data(Buffer.from(line + "\n"));
+    await settle(c, s, Infinity, 5);
+    got.push(s.lines()[0].error?.code ?? "ok");
+  }
+  expect(got).toEqual(["ok", "too_large"]);
+});
+
+test("a client that doesn't read holds the work: one reply waits for room, nothing more is computed until it's out", async () => {
+  const s = sink(0);
+  let handled = 0;
+  const c = new Conn(s, async (l) => { handled++; return echo(l); }, MAX_REQUEST_BYTES);
+  c.data(Buffer.from(req(1) + req(2) + req(3)));
+  for (let i = 0; i < 50; i++) await tick();
+  expect([handled, s.got.length]).toEqual([1, 0]);
+  await settle(c, s, Infinity, 10);
+  expect(handled).toBe(3);
+  expect(s.lines().map((r) => r.id)).toEqual([1, 2, 3]);
 });
 
 test("a partial line that passes the limit without a newline is too large as well", async () => {

@@ -102,6 +102,9 @@ Any other top-level key is refused.
 - `id` is `null` only when the request had no usable id: the line wasn't UTF-8 or JSON, wasn't
   an object, had no valid `id`, or was too large to read.
 - Clients branch on `code`. The `message` is for people and may change.
+- **The order of checks:** the line, then the envelope, then the method, then its params, then
+  the method's state. So a malformed request is `bad_request` or `bad_params` even while
+  telemetry is `unavailable` or `config.set` is off.
 
 | `code` | When | Connection |
 |---|---|---|

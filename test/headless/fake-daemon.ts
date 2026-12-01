@@ -10,13 +10,16 @@
 import { writeFileSync, openSync } from "node:fs";
 import { join, dirname } from "node:path";
 
-type Args = { run: string; profile: string | null; config: Record<string, string>; main: string; exe?: string };
+// register_after_ms: register that long after spawning the extension (default 0: before it).
+type Args = { run: string; profile: string | null; config: Record<string, string>; main: string; exe?: string; register_after_ms?: number };
 const a: Args = JSON.parse(process.argv[3]);
 
-writeFileSync(
+const register = () => writeFileSync(
   join(a.run, a.profile ? `daemon-${a.profile}.json` : "daemon.json"),
   JSON.stringify({ socket: join(a.run, "daemon.sock"), protocol_version: 3, daemon_version: "0.12.0-fake", profile: a.profile, pid: process.pid, exe: a.exe ?? "/usr/local/bin/synaps" }),
 );
+
+if (!a.register_after_ms) register();
 
 const logFd = openSync(join(dirname(a.run), `extension-${process.pid}.log`), "a");
 const child = Bun.spawn(["bun", a.main], { stdin: "pipe", stdout: "pipe", stderr: logFd, cwd: process.cwd(), env: process.env });
@@ -47,6 +50,7 @@ function send(method: string, params: unknown) {
 })();
 
 send("initialize", { protocol_version: 1, config: a.config });
+if (a.register_after_ms) setTimeout(register, a.register_after_ms);
 
 let ending = false;
 async function end() {

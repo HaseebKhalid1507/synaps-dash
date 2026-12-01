@@ -42,11 +42,11 @@ export type Ext = { h: Home; profile: string | null; sock: string; daemonPid: nu
 export const sockPath = (h: Home, profile: string | null = null) => join(h.run, profile ? `synaps-telemetry-${profile}.sock` : "synaps-telemetry.sock");
 
 /** Spawn a fake daemon that spawns the extension. Does not wait for the socket (see `ready`). */
-export async function spawnExtension(h: Home, opts: { profile?: string | null; config?: Record<string, string> } = {}): Promise<Ext> {
+export async function spawnExtension(h: Home, opts: { profile?: string | null; config?: Record<string, string>; registerAfterMs?: number } = {}): Promise<Ext> {
   const profile = opts.profile ?? null;
   const env = { ...process.env, HOME: h.home, XDG_DATA_HOME: h.data, XDG_RUNTIME_DIR: join(h.dir, "xdg"), SYNAPS_BASE_DIR: h.base, SYNAPS_RUNTIME_DIR: h.run };
   delete (env as any).SYNAPS_DASH_DAEMON_SOCKET;
-  const args = JSON.stringify({ run: h.run, profile, config: opts.config ?? {}, main: MAIN });
+  const args = JSON.stringify({ run: h.run, profile, config: opts.config ?? {}, main: MAIN, register_after_ms: opts.registerAfterMs ?? 0 });
   // `--idle-exit 600` as a real daemon's argv may carry it (config.get reads it from /proc)
   const p = Bun.spawn(["bun", FAKE, "daemon", args, "--idle-exit", "600"], { stdin: "pipe", stdout: "pipe", stderr: "inherit", cwd: h.home, env });
   const out: string[] = [];
@@ -76,7 +76,7 @@ export async function spawnExtension(h: Home, opts: { profile?: string | null; c
 }
 
 /** …and wait until its socket answers. */
-export async function startExtension(h: Home, opts: { profile?: string | null; config?: Record<string, string> } = {}): Promise<Ext> {
+export async function startExtension(h: Home, opts: { profile?: string | null; config?: Record<string, string>; registerAfterMs?: number } = {}): Promise<Ext> {
   const e = await spawnExtension(h, opts);
   try {
     await waitFor(`the extension's socket at ${e.sock}`, () => existsSync(e.sock));
