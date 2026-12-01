@@ -109,8 +109,8 @@ type Held = { fd: number; dev: number; offset: number; prefix: string; hash: Has
 
 /** The streamed generations ingest holds open between passes, so that no other file can be given
  *  their inodes (see the header). A worker keeps one for its life; ingestOnce without one opens
- *  and closes its own. A generation is let go after a pass that didn't hold it on (its state
- *  dropped, its source gone from the pass), or on a failure while reading it; close() lets go
+ *  and closes its own. A generation is let go at the end of a pass that didn't hold it on: its
+ *  state dropped, its source gone from the pass, or a failure while reading it. close() lets go
  *  of all. */
 export class Tails {
   private held = new Map<string, Held>();
@@ -220,7 +220,7 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
       if (prev) {
         const ph = Buffer.from(prev.head, "base64");
         const fits = ph.length <= hb.length && hb.subarray(0, ph.length).equals(ph) && size >= prev.offset;
-        if (fits && byHold && held!.offset === prev.offset && held!.prefix === prev.prefix) hash = held!.hash; // held since: proved
+        if (fits && byHold && held!.prefix === prev.prefix) hash = held!.hash; // held since, and the store agrees (the same hash: the same bytes, so the same offset)
         else if (fits && prev.prefix !== null) {
           const h = hashPrefix(fd, prev.offset, ctx.chunk);
           ctx.st.verify_bytes += prev.offset;
@@ -281,8 +281,9 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
     } catch (e) {
       ctx.onError(`${kind} ${path}`, e);
     } finally {
-      // not held (a failure: its hash may be past what the store has): let go
-      if (!kept) { if (byHold) tails.drop(source, inode); else closeQuietly(fd); }
+      // a failure: a new fd is closed now; a held one, its hash maybe past what the store has,
+      // isn't held on (not seen this pass), so the sweep lets it go
+      if (!kept && !byHold) closeQuietly(fd);
     }
   }
   // Generations not seen this pass: count, drop at the 2nd consecutive miss, and count

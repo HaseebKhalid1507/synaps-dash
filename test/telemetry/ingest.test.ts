@@ -730,13 +730,29 @@ test("held on another device proves nothing: the file is proved by content", () 
     newGeneration(x, longTrace(103));
     reuse(db, old, x);
     // a held file with the new file's inode number, on another device
-    tails.set(TRACES, statSync(x).ino, { ...h, fd: openSync(sb.db, "r"), dev: h.dev + 1 });
+    const other = join(sb.dir, "elsewhere");
+    writeFileSync(other, "");
+    tails.set(TRACES, statSync(x).ino, { ...h, fd: openSync(other, "r"), dev: h.dev + 1 });
     const st = ingestOnce(db, roots, { tails });
     expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
     expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
+    expect(openUnder(sb.dir)).not.toContain(other); // let go, not leaked
   } finally {
     tails.close();
   }
+});
+
+test("a pass that commits as it goes (over 5,000 lines): the saved prefix is the hash of what the last commit covers", () => {
+  sb = sandbox();
+  const root = join(sb.dir, "big");
+  mkdirSync(join(root, "cache"), { recursive: true });
+  const p = join(root, "cache", "api-log.jsonl");
+  writeFileSync(p, "not json\n" + Array.from({ length: 12_000 }, (_, i) => line(i)).join(""));
+  const roots = [resolveRoot("big", root)];
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).requests).toBe(12_000);
+  const fresh = ingestOnce(db, roots); // proved by content: a re-read would count the bad line again
+  expect([fresh.requests, fresh.bad_lines, fresh.lost_bytes, fresh.verify_bytes]).toEqual([0, 0, 0, statSync(p).size]);
 });
 
 test("a pass that fails while reading a held file lets it go: the saved prefix stays the hash of what its offset covers", () => {
@@ -744,11 +760,16 @@ test("a pass that fails while reading a held file lets it go: the saved prefix s
   const { roots, x } = traceRoot(sb.dir);
   writeFileSync(x, trace(101) + "not json\n");
   const db = openDb(sb.db);
+  const refuse = () => db.run("CREATE TEMP TRIGGER no_traces BEFORE INSERT ON main.traces BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  refuse();
+  expect(ingestOnce(db, roots).errors).toBe(1); // without Tails: the file isn't left open
+  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
+  db.run("DROP TRIGGER no_traces");
   const tails = new Tails();
   try {
     ingestOnce(db, roots, { tails });
     appendFileSync(x, trace(102));
-    db.run("CREATE TEMP TRIGGER no_traces BEFORE INSERT ON main.traces BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    refuse();
     const failed = ingestOnce(db, roots, { tails });
     expect([failed.errors, failed.traces]).toEqual([1, 0]);
     expect(tails.size).toBe(0);
