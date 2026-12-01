@@ -10,7 +10,7 @@
 
 import { readFileSync, readdirSync, writeFileSync, existsSync, openSync, closeSync, renameSync, chmodSync } from "node:fs";
 import { join } from "node:path";
-import { Fail } from "./protocol.ts";
+import { Fail } from "./errors.ts";
 import { libcFlock, LOCK_EX, LOCK_NB, LOCK_UN } from "./flock.ts";
 
 /** Whose config: the host daemon's, as main.ts finds it. */
@@ -252,10 +252,9 @@ export function configSnapshot(c: ConfigCtx) {
   };
 }
 
-/** config.set: one key (`value` null removes it), validated, written under the lock; then the
- *  new snapshot. Refusals throw Fail: `bad_params` for the key or value, `conflict` when the
- *  file can't be written (no config of the profile's own, the lock held, an I/O error). */
-export async function setConfig(c: ConfigCtx, key: string, raw: string | null) {
+/** config.set's key and value, checked (Fail `bad_params`), as they would be written: trimmed,
+ *  a list deduplicated (empty is null). Pure: config.set runs it before its gate. */
+export function checkSet(key: string, raw: string | null): string | null {
   const def = Object.hasOwn(CONFIG_KEYS, key) ? CONFIG_KEYS[key] : null;
   if (!def) throw new Fail("bad_params", `'${key}' is not one of the editable keys`);
   let value = raw === null ? null : raw.trim();
@@ -267,6 +266,14 @@ export async function setConfig(c: ConfigCtx, key: string, raw: string | null) {
     }
     value = xs.length ? xs.join(", ") : null;
   }
+  return value;
+}
+
+/** config.set: one key (`value` null removes it), checked (checkSet), written under the lock;
+ *  then the new snapshot. Refusals throw Fail: `bad_params` for the key or value, `conflict` when
+ *  the file can't be written (no config of the profile's own, the lock held, an I/O error). */
+export async function setConfig(c: ConfigCtx, key: string, raw: string | null) {
+  const value = checkSet(key, raw);
   try {
     await writeConfigKey(c, key, value);
   } catch (e: any) {

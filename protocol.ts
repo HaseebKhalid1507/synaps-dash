@@ -8,6 +8,8 @@
 
 import type { TelemetryQuery } from "./telemetry/query.ts";
 import { routeTelemetry } from "./telemetry/route.ts";
+import { Fail, type ErrorCode } from "./errors.ts";
+import { checkSet } from "./config.ts";
 
 export const SERVICE = "synaps-telemetry";
 /** Bumped only for a change an existing client could misread; additions keep it (README). */
@@ -17,14 +19,7 @@ export const MAX_REQUEST_BYTES = 64 * 1024;
 /** One reply line, without its newline. */
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
-export type ErrorCode =
-  | "bad_request" | "too_large" | "unknown_method" | "bad_params" | "not_found"
-  | "unavailable" | "config_set_off" | "conflict" | "internal" | "overloaded";
-
-/** A refusal with its code; any other throw is `internal`. */
-export class Fail extends Error {
-  constructor(readonly code: ErrorCode, message: string) { super(message); }
-}
+export { Fail, type ErrorCode } from "./errors.ts";
 
 export type Id = string | number;
 
@@ -82,6 +77,7 @@ const METHODS: Record<string, Method> = {
     params: { key: "str", value: "str|null" },
     required: ["key", "value"],
     run: (p, d) => {
+      checkSet(p.key, p.value); // the key and value first, whatever the gate (README: params before state)
       if (!d.configSetOn()) {
         throw new Fail("config_set_off", "config.set is off: this socket can't tell a caller on the daemon's machine from one forwarded over SSH, so it writes nothing unless the daemon's config sets extension.synaps-dash.remote_config = on");
       }

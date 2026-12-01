@@ -43,19 +43,29 @@ ls -l ~/.synaps-cli/run/synaps-telemetry.sock
 - **Path:** `<run_dir>/synaps-telemetry.sock` for the default daemon, and
   `<run_dir>/synaps-telemetry-<profile>.sock` for a profile daemon. `<run_dir>` is the
   daemon's run directory (`~/.synaps-cli/run`, the one holding its `daemon*.json`).
-- **Mode:** 0600, owned by the daemon's user. It's created under `umask 0177`, so it never
-  exists with a wider mode.
+- **Mode:** 0600, owned by the daemon's user. It's bound at a private temporary name under
+  `umask 0177`, then moved into place, so it never exists with a wider mode.
 - **Lifetime:** the socket is there while the extension runs under a **registered daemon**
   (a `daemon*.json` whose pid is the extension's parent), and it's removed when the
   extension stops.
+- **Ownership:** an instance serves only while it holds an exclusive lock (`flock`) on
+  `<socket path>.lock` beside it, from before it looks at the path until it stops. The kernel
+  drops the lock when the process ends, so a crashed instance frees it. The lock file stays.
 - **Startup:**
-  - a stale socket left by a process that died is replaced;
+  - the run dir must be a real directory of the daemon's user with no group or other access
+    (Synaps makes it 0700): only then is the socket's name its own. Otherwise this instance
+    stays dormant;
+  - if another instance holds the lock, this one stays dormant;
+  - a stale socket left by a process that died is replaced, atomically, and only if the path
+    still names that same socket (device and inode) after the check;
   - if another live process answers on the path, this instance stays dormant;
-  - if the path is anything other than a socket, it's left alone and this instance stays
-    dormant;
+  - if the path is anything other than a socket (a file, a symlink, dangling or not), it's
+    left alone and this instance stays dormant;
   - an in-process `synaps` that loads the plugin also stays dormant.
 
   Each of these cases is logged.
+- **Stop:** the path is removed only if it still names this instance's socket. A listener that
+  took the path since is left alone.
 - **Remote:** forward the socket like the daemon's own, in the **same** `ssh`:
 
   ```bash
@@ -73,7 +83,7 @@ ls -l ~/.synaps-cli/run/synaps-telemetry.sock
   ignored, and so are blank lines.
 - **Order:** a connection can carry any number of requests. They're answered one at a time,
   in order, one reply line per request line (blank lines get none). Requests can be sent
-  without waiting for replies.
+  without waiting for replies; the server stops reading when too many wait (see Limits).
 - **Close:** either side can close at any time. A request whose reply wasn't read is simply
   dropped.
 
@@ -102,9 +112,18 @@ Any other top-level key is refused.
 - `id` is `null` only when the request had no usable id: the line wasn't UTF-8 or JSON, wasn't
   an object, had no valid `id`, or was too large to read.
 - Clients branch on `code`. The `message` is for people and may change.
-- **The order of checks:** the line, then the envelope, then the method, then its params, then
-  the method's state. So a malformed request is `bad_request` or `bad_params` even while
-  telemetry is `unavailable` or `config.set` is off.
+- **The order of checks:**
+  1. the line (`too_large`, `bad_request`);
+  2. the envelope: `id`, `method`, `params` an object (`bad_request`);
+  3. the method (`unknown_method`);
+  4. its params: names, types, the required ones, and every value the method can refuse:
+     `host`, `group`, `bucket`, `sort`, `model`, and `config.set`'s `key` and `value`
+     (`bad_params`);
+  5. the method's state: telemetry `unavailable`, `config_set_off`, `not_found`, `conflict`.
+
+  So a request gets the same code for its own mistakes whatever the state: `bad_params` for
+  `{"group": "nonsense"}` with telemetry on or off, and for an uneditable key with `config.set`
+  on or off.
 
 | `code` | When | Connection |
 |---|---|---|
@@ -117,16 +136,34 @@ Any other top-level key is refused.
 | `config_set_off` | `config.set` while `remote_config` is off (see below) | stays open |
 | `conflict` | `config.set` couldn't write: a profile with no config of its own, the lock held by another writer for 3 s, or an I/O error | stays open |
 | `internal` | a method failed unexpectedly. The details go to the extension's log only. | stays open |
+| `overloaded` | (`id` null) more than `max_pending_bytes` read but not answered: the requests before are answered first, then this error, then the server closes the connection; **or** a connection beyond `max_connections`, answered with only this | closed |
 
 ### Limits
 
-| | Bytes | Without the newline |
+| | Limit | `info.limits` |
 |---|---|---|
-| Request line | 65,536 (64 KiB) | yes |
-| Reply line | 4,194,304 (4 MiB) | yes |
+| A request line, without its newline | 65,536 bytes (64 KiB) | `max_request_bytes` |
+| A reply line, without its newline | 4,194,304 bytes (4 MiB) | `max_response_bytes` |
+| Requests read but not answered, per connection | 16 | `max_pending_requests` |
+| Bytes read but not answered, per connection | 1,048,576 (1 MiB) | `max_pending_bytes` |
+| Connections at once | 16 | `max_connections` |
+| Work held with no progress | 30 s | `stall_ms` |
 
-Both are in `info.limits`. synaps-desk's dash client puts today's largest reply, `telemetry.latency`
-over all time, at about 60 KB (its `dash.rs`). `telemetry.session` grows with a session's requests.
+synaps-desk's dash client puts today's largest reply, `telemetry.latency` over all time, at
+about 60 KB (its `dash.rs`). `telemetry.session` grows with a session's requests.
+
+- **Pipelining:** a client may send as much as it likes. From 256 KiB or 16 requests read but
+  not answered, the server stops reading that connection until it has answered them, so the
+  kernel's buffers fill and the client's writes wait. A request is worked on only once the
+  reply before it is out, so a client that doesn't read its replies stops its own requests.
+  The bytes already in flight when reading stopped can still take a connection past
+  `max_pending_bytes`; then it gets `overloaded` as above.
+- **Stalls:** a connection holding work that makes no progress for `stall_ms` is closed,
+  without a reply: a request line left unfinished while the server reads, a reply the client
+  takes none of, or a request its method doesn't answer. An idle connection, with nothing sent
+  and not answered, is kept as long as the client likes.
+- **So** a server holds at most `max_connections` × (`max_pending_bytes` + one reply), about
+  80 MiB, whatever its clients do. A connection's limits don't touch any other's.
 
 ### Versioning
 
@@ -174,7 +211,8 @@ answers for the path in each section title. `telemetry.summary` is
   "daemon": {"pid": 814, "profile": null, "daemon_version": "0.12.0", "protocol_version": 3},
   "telemetry": {"enabled": true, "why": null},
   "config_set": "off",
-  "limits": {"max_request_bytes": 65536, "max_response_bytes": 4194304},
+  "limits": {"max_request_bytes": 65536, "max_response_bytes": 4194304, "max_pending_requests": 16,
+             "max_pending_bytes": 1048576, "max_connections": 16, "stall_ms": 30000},
   "methods": ["info", "telemetry.summary", "telemetry.spend", "telemetry.agents", "telemetry.cache",
               "telemetry.latency", "telemetry.sessions", "telemetry.heatmap", "telemetry.health",
               "telemetry.session", "config.get", "config.set"]}}
@@ -246,8 +284,8 @@ off.
 
 ## Security boundary
 
-The socket is 0600 in the daemon's run dir (itself 0700), so only the daemon's user, and root,
-can connect. The filesystem is the gate, as it is for `daemon.sock`, so there's no token.
+The socket is 0600 in the daemon's run dir (itself 0700; the extension won't serve in a run dir
+that others can enter), so only the daemon's user, and root, can connect. The filesystem is the gate, as it is for `daemon.sock`, so there's no token.
 Nothing on the socket starts a session, sends input, or reads messages, prompts, env or tool
 output:
 
@@ -293,8 +331,14 @@ closed, never written, moved, truncated or locked. Symlinks and FIFOs are skippe
   and a watchdog replaces the worker if it goes quiet.
 - **Logs:** each log is tailed from a saved byte offset per (file, inode). Synaps rotates by
   rename, so a rotated generation is finished from where it left off and the fresh file is
-  read from 0. A truncated or replaced file restarts, a vanished generation's unread bytes are
-  counted (`lost_bytes`), and every insert is idempotent.
+  read from 0.
+- **Generations:** an inode doesn't name a generation (ext4 gives a freed inode to the next
+  file created, so the fresh log can sit on the dropped one's inode), and neither do its first
+  64 bytes (trace records of one session share them). So a saved offset is used only when the
+  file still has the same first 64 bytes, at least that many bytes, and the same 4 KiB just
+  before the offset (by hash). Otherwise the file is read again from 0, and since every insert
+  is idempotent, that costs time, never a record. What was seen but not read of a generation
+  that is gone is counted (`lost_bytes`, a lower bound).
 - **Rollups:** the worker keeps daily rollups, so queries read a row per day, not a row per
   request.
 - **Errors:** they're counted in `telemetry.health` and never take the extension down.

@@ -33,46 +33,52 @@ const ok = (body: unknown): Routed => ({ status: 200, body });
 const bad = (msg: string, status = 400): Routed => ({ status, body: { error: msg } });
 
 /** `path` is one of /api/telemetry/{summary,spend,agents,cache,latency,sessions,heatmap,health}
- *  or /api/telemetry/session/<encoded id>; anything else is a 404. `q` null: the store is off
- *  (503 with `why`). A query that throws is a 500; its details go to `onError` only. */
+ *  or /api/telemetry/session/<encoded id>; anything else is a 404. The request's own values are
+ *  checked first (400), whatever the store's state; then `q` null: the store is off (503 with
+ *  `why`). A query that throws is a 500; its details go to `onError` only. */
 export function routeTelemetry(path: string, sp: URLSearchParams, q: TelemetryQuery | null, why?: string, onError?: (e: unknown) => void): Routed {
-  if (!q) return bad(why ?? "telemetry is disabled", 503);
   const f = filter(sp);
   if (typeof f === "string") return bad(f);
-  try {
-    switch (path) {
-      case "/api/telemetry/summary": return ok(q.summary(f));
-      case "/api/telemetry/spend": {
-        const bucket = sp.get("bucket") ?? "day";
-        if (bucket !== "day") return bad("bucket: only 'day' is supported");
-        const group = sp.get("group") ?? "model";
-        if (!["model", "role", "host"].includes(group)) return bad("group: model|role|host");
-        return ok(q.spend(f, group));
-      }
-      case "/api/telemetry/agents": return ok(q.agents(f));
-      case "/api/telemetry/cache": return ok(q.cache(f));
-      case "/api/telemetry/latency": {
-        const m = sp.get("model");
-        if (m && !/^[\w.:@\/-]{1,128}$/.test(m)) return bad("bad model");
-        return ok(q.latency(f, m ? m.replace(/^[^/]+\//, "") : null));
-      }
-      case "/api/telemetry/sessions": {
-        const sort = sp.get("sort") ?? "cost";
-        if (!["cost", "updated", "requests"].includes(sort)) return bad("sort: cost|updated|requests");
-        const qs = (sp.get("q") ?? "").slice(0, 200) || null;
-        return ok(q.sessions(f, sort, intParam(sp.get("limit"), 1, 500, 50), intParam(sp.get("offset"), 0, 1e9, 0), qs));
-      }
-      case "/api/telemetry/heatmap": return ok(q.heatmap(f));
-      case "/api/telemetry/health": return ok(q.health(f));
+  let run: (q: TelemetryQuery) => Routed;
+  switch (path) {
+    case "/api/telemetry/summary": run = (q) => ok(q.summary(f)); break;
+    case "/api/telemetry/spend": {
+      const bucket = sp.get("bucket") ?? "day";
+      if (bucket !== "day") return bad("bucket: only 'day' is supported");
+      const group = sp.get("group") ?? "model";
+      if (!["model", "role", "host"].includes(group)) return bad("group: model|role|host");
+      run = (q) => ok(q.spend(f, group));
+      break;
     }
-    const m = /^\/api\/telemetry\/session\/([^/]{1,200})$/.exec(path);
-    if (m) {
+    case "/api/telemetry/agents": run = (q) => ok(q.agents(f)); break;
+    case "/api/telemetry/cache": run = (q) => ok(q.cache(f)); break;
+    case "/api/telemetry/latency": {
+      const m = sp.get("model");
+      if (m && !/^[\w.:@\/-]{1,128}$/.test(m)) return bad("bad model");
+      run = (q) => ok(q.latency(f, m ? m.replace(/^[^/]+\//, "") : null));
+      break;
+    }
+    case "/api/telemetry/sessions": {
+      const sort = sp.get("sort") ?? "cost";
+      if (!["cost", "updated", "requests"].includes(sort)) return bad("sort: cost|updated|requests");
+      const qs = (sp.get("q") ?? "").slice(0, 200) || null;
+      const limit = intParam(sp.get("limit"), 1, 500, 50), offset = intParam(sp.get("offset"), 0, 1e9, 0);
+      run = (q) => ok(q.sessions(f, sort, limit, offset, qs));
+      break;
+    }
+    case "/api/telemetry/heatmap": run = (q) => ok(q.heatmap(f)); break;
+    case "/api/telemetry/health": run = (q) => ok(q.health(f)); break;
+    default: {
+      const m = /^\/api\/telemetry\/session\/([^/]{1,200})$/.exec(path);
+      if (!m) return bad("not found", 404);
       let id: string;
       try { id = decodeURIComponent(m[1]); } catch { return bad("bad id"); }
-      const r = q.session(id);
-      return r ? ok(r) : bad("no such session", 404);
+      run = (q) => { const r = q.session(id); return r ? ok(r) : bad("no such session", 404); };
     }
-    return bad("not found", 404);
+  }
+  if (!q) return bad(why ?? "telemetry is disabled", 503);
+  try {
+    return run(q);
   } catch (e) {
     // details go to the extension log, never to the client
     try { onError?.(e); } catch {}
