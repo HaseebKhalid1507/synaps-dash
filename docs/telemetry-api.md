@@ -1,10 +1,13 @@
-# synaps·dash telemetry — API contract (v1)
+# synaps·dash telemetry: result shapes (v1)
 
-Source of truth for the store worker (implements) and the UI worker (consumes).
-If the store worker must change a shape, it updates THIS file and the change is
-called out in its report. All endpoints: GET, JSON, behind synaps-dash's existing
-token cookie (`tokenOk`), same as `/api/models`. All money is USD at API list price
-(estimate, see pricing.ts) — the UI labels it "API-equivalent".
+The JSON each `telemetry.*` method of the extension's socket answers (README.md, "The socket").
+Each section is titled with the router path that gives the same JSON, the path `telemetry/cli.ts
+query` still takes. Method `telemetry.<name>` is the section `/api/telemetry/<name>`, and
+`telemetry.session {id}` is `/api/telemetry/session/:id`. The query params below are the
+methods' params, typed: numbers are JSON integers, everything else a string. If a shape must
+change, this file changes with it, and an incompatible change bumps the socket's `protocol`
+(README, "Versioning"). All money is USD at API list price (an estimate, see pricing.ts);
+label it "API-equivalent".
 
 Common query params: `from`, `to` (unix ms, optional; default = all time),
 `host` (`bella`|`jade`|`unknown`|omitted = all; `unknown` = sessions whose origin machine can't be
