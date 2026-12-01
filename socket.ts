@@ -126,11 +126,8 @@ export class Conn {
     let cut = 0;
     for (let nl = this.inBuf.indexOf(NL); nl >= 0 && nl < room; nl = this.inBuf.indexOf(NL, nl + 1)) cut = nl + 1;
     this.inBuf = Buffer.from(this.inBuf.subarray(0, cut));
-    this.unsplit = 0;
-    for (let i = this.inBuf.indexOf(NL); i >= 0; i = this.inBuf.indexOf(NL, i + 1)) this.unsplit++;
-    this.partialSince = null;
     this.fill(); // a line over the request limit among them is refused first (too_large)
-    if (!this.stopped) this.refuse("overloaded");
+    if (!this.stopped) this.refuse("overloaded"); // (which leaves nothing unsplit)
   }
 
   /** The socket has room again. */

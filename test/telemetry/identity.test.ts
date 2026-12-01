@@ -3,7 +3,7 @@
 // file ingest can't open or list is an error, never a skipped special file. A file cut while its
 // proof reads it is never proved by bytes it no longer holds.
 import { test, expect, afterEach } from "bun:test";
-import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, statSync, statfsSync, chmodSync, rmSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, copyFileSync } from "node:fs";
+import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, statSync, statfsSync, chmodSync, rmSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, utimesSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { openDb } from "../../telemetry/schema.ts";
@@ -158,8 +158,10 @@ test("a saved birth time that differs on the same device is another file (read f
   settle();
   const db = openDb(sb.db);
   ingestOnce(db, roots, FAST);
-  const [dev, born] = String((db.query("SELECT birth FROM ingest_state").get() as any).birth).split(":");
-  expect(BigInt(born)).toBeGreaterThan(0n);
+  const saved = db.query("SELECT birth, stamp FROM ingest_state").get() as any;
+  const [dev, born] = String(saved.birth).split(":");
+  expect([dev, BigInt(born)]).toEqual([String(statSync(x).dev), statSync(x, { bigint: true }).birthtimeNs]); // the device, then the birth
+  expect(String(saved.stamp).split(":")[0]).toBe(dev); // the status names the device too
   db.run("UPDATE ingest_state SET birth = ?, stamp = NULL", [`${dev}:${BigInt(born) - 1n}`]);
   const other = ingestOnce(db, roots, FAST);
   expect([other.bad_lines, other.lost_bytes, other.verify_bytes]).toEqual([1, frag.length, 0]);
@@ -275,3 +277,108 @@ test("out of file descriptors (EMFILE): the pass reports errors (never skipped f
   expect([o.p4.errors, o.p4.requests, o.p4.legacy, o.p4.sessions, o.p4.bad_lines, o.p4.lost_bytes]).toEqual([0, 0, 0, 0, 0, 0]);
   expect(o.skips).toBe(3); // the fixture's .lock, index.jsonl, broken.json: nothing more
 }, SLOW);
+
+// ── what the mutants found (dash-mutants-r4.py on 551bb16) ──
+
+test("cut in place below its offset, birth time settled (the same file): read again from 0, the unread counted lost", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const frag = trace(109).slice(0, 150);
+  writeFileSync(x, trace(101) + trace(104) + frag);
+  settle();
+  const db = openDb(sb.db);
+  ingestOnce(db, roots, FAST);
+  const ino = statSync(x).ino;
+  truncateSync(x, 0);
+  appendFileSync(x, trace(105));
+  expect(statSync(x).ino).toBe(ino);
+  settle();
+  const st = ingestOnce(db, roots, FAST);
+  expect([st.errors, st.traces, st.lost_bytes, st.by_birth]).toEqual([0, 1, 150, 0]);
+  expect(keys(db)).toEqual(["req_p101", "req_p104", "req_p105"]);
+});
+
+test("no birth times: a file rewritten in place to the same size, its mtime put back, isn't unchanged (its ctime moved): proved by content, and read again", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const NB = { births: false, settleMs: SETTLE };
+  writeFileSync(x, trace(101));
+  utimesSync(x, 1_790_000_000, 1_790_000_000); // whole seconds: put back exactly below
+  settle();
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots, NB).traces).toBe(1);
+  writeFileSync(x, trace(103)); // the same size, other bytes
+  utimesSync(x, 1_790_000_000, 1_790_000_000);
+  expect(statSync(x, { bigint: true }).mtimeNs).toBe(1_790_000_000_000_000_000n);
+  settle();
+  const st = ingestOnce(db, roots, NB);
+  expect([st.by_stamp, st.by_content, st.traces, st.verify_bytes]).toEqual([0, 0, 1, trace(101).length]);
+  expect(keys(db)).toEqual(["req_p101", "req_p103"]);
+});
+
+test("a file continued by its birth time keeps no prefix once it grows: if its birth time proves nothing later (another device), it's read again from 0, not checked against a stale hash", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n");
+  settle();
+  const db = openDb(sb.db);
+  ingestOnce(db, roots, FAST);
+  appendFileSync(x, trace(102));
+  settle();
+  expect(ingestOnce(db, roots, FAST).by_birth).toBe(1);
+  expect(state(db)[0].prefix).toBeNull();
+  const { birth } = db.query("SELECT birth FROM ingest_state").get() as any;
+  db.run("UPDATE ingest_state SET birth = ?, stamp = NULL", [`${Number(birth.split(":")[0]) + 1}:${birth.split(":")[1]}`]);
+  const st = ingestOnce(db, roots, FAST);
+  expect([st.bad_lines, st.verify_bytes, st.lost_bytes, st.by_content]).toEqual([1, 0, 0, 0]);
+});
+
+test("a directory ingest may not list (EACCES) is an error, and nothing under it is pruned", () => {
+  if (process.getuid?.() === 0) return console.log("(root lists anything: EACCES can't be tested)");
+  sb = sandbox();
+  const roots = [resolveRoot("bella", sb.bella)];
+  const db = openDb(sb.db);
+  const first = ingestOnce(db, roots);
+  const sessions = (db.query("SELECT COUNT(*) n FROM session_copies").get() as any).n;
+  expect(sessions).toBeGreaterThan(0);
+  const dir = join(sb.bella, "sessions");
+  chmodSync(dir, 0o000);
+  try {
+    const st = ingestOnce(db, roots);
+    expect(st.errors).toBe(1);
+    expect(String(meta(db, "last_error"))).toContain("EACCES");
+    expect([st.pruned, (db.query("SELECT COUNT(*) n FROM session_copies").get() as any).n]).toEqual([0, sessions]);
+  } finally {
+    chmodSync(dir, 0o755);
+  }
+  expect([first.errors, ingestOnce(db, roots).errors]).toEqual([0, 0]);
+});
+
+test("logs ingest can't reach for two passes (their directory unlistable, then a file unopenable): errors, and no state ages out; once they can be read, nothing is read again", () => {
+  if (process.getuid?.() === 0) return console.log("(root reads anything: EACCES can't be tested)");
+  sb = sandbox();
+  const roots = [resolveRoot("bella", sb.bella)];
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const states = () => (db.query("SELECT source, inode, offset, missing FROM ingest_state ORDER BY source, inode").all() as any[]);
+  const before = states();
+  expect(before.length).toBeGreaterThanOrEqual(3); // api-log, .1, request-trace
+  const cache = join(sb.bella, "cache");
+  for (const [what, shut, open] of [
+    ["the cache directory", () => chmodSync(cache, 0o000), () => chmodSync(cache, 0o755)],
+    ["the api-log", () => chmodSync(join(cache, "api-log.jsonl"), 0o000), () => chmodSync(join(cache, "api-log.jsonl"), 0o644)],
+  ] as const) {
+    shut();
+    try {
+      for (let i = 0; i < 2; i++) {
+        const st = ingestOnce(db, roots);
+        expect([what, st.errors > 0, st.lost_bytes]).toEqual([what, true, 0]);
+      }
+      expect(states()).toEqual(before);
+    } finally {
+      open();
+    }
+    const back = ingestOnce(db, roots);
+    expect([what, back.errors, back.requests, back.traces, back.bad_lines, back.lost_bytes]).toEqual([what, 0, 0, 0, 0, 0]);
+  }
+});

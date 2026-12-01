@@ -40,7 +40,8 @@ const TICK_GAP_MS = PERF ? 50 : 2500;
 test(`a 60K-row backfill runs in the worker: main-thread tick gaps stay < ${TICK_GAP_MS} ms while querying`, async () => {
   const sb = sandbox();
   synthRoot(join(sb.dir, "syn"), 60_000, 120);
-  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "bella", sources: `syn=${join(sb.dir, "syn")}`, includeLocal: false, intervalMs: 50 }, () => {});
+  // the worker beats while it reads (at most once a second): never taken for a silent one
+  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "bella", sources: `syn=${join(sb.dir, "syn")}`, includeLocal: false, intervalMs: 50, staleMs: 3000 }, () => {});
   try {
     let last = performance.now(), maxGap = 0, ticks = 0;
     const timer = setInterval(() => { const n = performance.now(); maxGap = Math.max(maxGap, n - last); last = n; ticks++; }, 2);
@@ -54,6 +55,7 @@ test(`a 60K-row backfill runs in the worker: main-thread tick gaps stay < ${TICK
     expect(ticks).toBeGreaterThan(50);
     expect(maxGap).toBeLessThan(TICK_GAP_MS);
     expect(t.query!.summary({}).all.requests).toBe(60_000);
+    expect(t.stats().spawns).toBe(1);
   } finally {
     t.stop();
     sb.done();
@@ -180,6 +182,33 @@ test("an old worker's exit never starts another one: one live worker at a time, 
   sb.done();
 }, SLOW);
 
+test("a replaced worker that dies late: its words aren't heard, its exit starts nothing", async () => {
+  const sb = sandbox();
+  const n = join(sb.dir, "count");
+  // the first worker is silent until replaced, then speaks (a pass with errors, an error); the
+  // others stay silent. The watchdog's kill lands 800 ms late.
+  const url = fake(sb.dir, "late.ts", `
+    const fs = require("node:fs");
+    const n = fs.existsSync(${JSON.stringify(n)}) ? Number(fs.readFileSync(${JSON.stringify(n)}, "utf8")) + 1 : 1;
+    fs.writeFileSync(${JSON.stringify(n)}, String(n));
+    process.on("message", () => {
+      if (n === 1) setTimeout(() => { process.send({ type: "pass", stats: { ms: 9999, errors: 1 } }); process.send({ type: "error", error: "late word" }); }, 300);
+    });`);
+  const logs: string[] = [];
+  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: url, staleMs: 150, restartBaseMs: 10,
+    kill: (w) => { setTimeout(() => w.kill("SIGKILL"), 800); } }, (...a) => logs.push(a.join(" ")));
+  try {
+    expect(await until(() => t.stats().spawns >= 2)).toBe(true);
+    await Bun.sleep(1500); // the first worker spoke, then died, long after it was replaced
+  } finally { t.stop(); }
+  expect(logs.filter((l) => l.includes("late word") || l.includes("ingest {"))).toEqual([]);
+  expect(logs.filter((l) => l.includes("exited"))).toEqual([]);
+  expect(logs.filter((l) => l.includes("silent for")).length).toBe(t.stats().spawns - 1); // every restart a replacement
+  expect(t.stats().spawns).toBeGreaterThanOrEqual(4);
+  await until(() => children("late.ts").length === 0, 10_000);
+  sb.done();
+}, SLOW);
+
 test("at a low descriptor limit (256), more logs than it (2 roots, 100 rotated generations, 220 daily logs): all read; replacements keep the headroom; ingest works after them", () => {
   const sb = sandbox();
   const day = (i: number) => new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
@@ -256,9 +285,13 @@ test("the extension killed outright (SIGKILL, nothing runs): its worker sees the
   while (!text.includes("\n")) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); }
   const { worker } = JSON.parse(text);
   const alive = () => { try { return !readFileSync(`/proc/${worker}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
-  expect(alive()).toBe(true);
-  p.kill("SIGKILL");
-  await p.exited;
-  expect(await until(() => !alive(), 15_000)).toBe(true);
-  sb.done();
+  try {
+    expect(alive()).toBe(true);
+    p.kill("SIGKILL");
+    await p.exited;
+    expect(await until(() => !alive(), 15_000)).toBe(true);
+  } finally {
+    try { if (alive()) process.kill(worker, "SIGKILL"); } catch {} // a failed test leaves no orphan behind
+    sb.done();
+  }
 }, SLOW);

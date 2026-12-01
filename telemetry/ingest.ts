@@ -301,8 +301,7 @@ function streamSource(ctx: Ctx, host: string, kind: string, source: string, file
       }
       commit();
     } catch (e) {
-      ctx.onError(`${kind} ${path}`, e);
-      complete = false;
+      ctx.onError(`${kind} ${path}`, e); // it was seen (live): the others are aged as usual
     } finally {
       closeQuietly(fd);
     }

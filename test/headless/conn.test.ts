@@ -531,3 +531,23 @@ test("a writer that takes nothing: the first reply waits, 16 max-size lines in o
   expect(s.ended).toBe(true);
   expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
 });
+
+test("at the boundary: of a read past the cap, a line that exactly fills the room is kept; one byte more is refused", async () => {
+  for (const [extra, want] of [[0, [1, 2, "overloaded"]], [1, [1, "overloaded"]]] as const) {
+    const s = psink(Infinity);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let first = true;
+    const n = big(1).length; // 60,057 with its newline
+    const c = new Conn(s, async (l) => { if (first) { first = false; await gate; } return echo(l); }, { pauseRequests: 100, pauseBytes: 1 << 30, maxPendingBytes: 2 * n });
+    c.data(Buffer.from(big(1)));
+    await tick();
+    c.data(Buffer.from(sized(2, n - 1 + extra) + big(3))); // the room is n: a line of n bytes, or n + 1, then one more
+    expect(c.pending().bytes).toBeLessThanOrEqual(2 * n);
+    expect(c.pending()).toEqual(extra ? { requests: 1, bytes: n } : { requests: 2, bytes: 2 * n });
+    release();
+    await settle(c, s, Infinity, 20);
+    expect(ids(s)).toEqual([...want]);
+    expect(c.pending()).toEqual({ requests: 0, bytes: 0 });
+  }
+});

@@ -18,8 +18,9 @@ import { localRoot, parseSources } from "./ingest.ts";
 export type TelemetryConfig = {
   enabled: boolean; dbPath: string; host: string; sources: string; profile?: string | null;
   intervalMs?: number; includeLocal?: boolean; releasesRepo?: string | null;
-  // test seams (workerUrl: the worker script, a path or file: URL)
-  workerUrl?: string; staleMs?: number; restartBaseMs?: number;
+  // test seams (workerUrl: the worker script, a path or file: URL; kill: how the watchdog kills a
+  // worker, which tests delay, as a worker in uninterruptible I/O dies only once the I/O ends)
+  workerUrl?: string; staleMs?: number; restartBaseMs?: number; kill?: (w: Subprocess) => void;
 };
 
 const dataDir = () => join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "synaps-telemetry");
@@ -120,7 +121,7 @@ export function startTelemetry(cfg: TelemetryConfig, log: (...a: unknown[]) => v
     if (stopped || !worker || Date.now() - lastBeat < staleMs) return;
     const w = worker;
     worker = null;
-    try { w.kill("SIGKILL"); } catch {}
+    try { (cfg.kill ?? ((w) => w.kill("SIGKILL")))(w); } catch {}
     schedule(`silent for ${Math.round((Date.now() - lastBeat) / 1000)}s`);
   }, Math.min(15_000, Math.max(10, staleMs / 4)));
   spawn();
