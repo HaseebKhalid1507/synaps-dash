@@ -161,9 +161,11 @@ test("the real worker, replaced by the watchdog again and again with its logs un
 
 test("an old worker's exit never starts another one: one live worker at a time, one restart per replacement", async () => {
   const sb = sandbox();
-  const url = fake(sb.dir, "silent2.ts", `const quiet = () => {}; if (typeof process.send === "function") process.on("message", quiet); else self.onmessage = quiet;`);
+  // silent, and deaf to SIGTERM: only a kill it can't refuse ends it
+  const url = fake(sb.dir, "silent2.ts", `const quiet = () => {}; if (typeof process.send === "function") { process.on("message", quiet); process.on("SIGTERM", quiet); } else self.onmessage = quiet;`);
   const logs: string[] = [];
-  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: url, staleMs: 150, restartBaseMs: 10 }, (...a) => logs.push(a.join(" ")));
+  // restarts at once: a replaced worker's exit lands after its successor started
+  const t = startTelemetry({ enabled: true, dbPath: sb.db, host: "x", sources: "", includeLocal: false, workerUrl: url, staleMs: 150, restartBaseMs: 1 }, (...a) => logs.push(a.join(" ")));
   let most = 0;
   try {
     const deadline = Date.now() + 60_000;

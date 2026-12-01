@@ -114,7 +114,8 @@ export function startTelemetry(cfg: TelemetryConfig, log: (...a: unknown[]) => v
       schedule("failed to start");
     }
   };
-  // Watchdog: a worker that stops beating (wedged on I/O, stuck loop) is killed and replaced.
+  // Watchdog: a worker that stops beating (wedged on I/O, stuck loop) is killed (SIGKILL: it may
+  // not be in a state to handle anything) and replaced.
   const dog = setInterval(() => {
     if (stopped || !worker || Date.now() - lastBeat < staleMs) return;
     const w = worker;
@@ -132,7 +133,7 @@ export function startTelemetry(cfg: TelemetryConfig, log: (...a: unknown[]) => v
       if (pending) clearTimeout(pending);
       const w = worker;
       worker = null;
-      try { w?.kill(); } catch {}
+      try { w?.kill("SIGKILL"); } catch {} // nothing to finish: a pass commits as it goes (SQLite, WAL)
     },
     stats: () => ({ spawns, restarts, lastDelay }),
   };

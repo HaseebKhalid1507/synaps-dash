@@ -204,9 +204,10 @@ const bind = (o: Record<string, unknown>) => {
  *  than the settle time; null otherwise. */
 function identity(ctx: Ctx, s: BigIntStats): { birth: string | null; stamp: string | null } {
   const now = BigInt(Date.now()) * 1_000_000n;
-  const old = (t: bigint) => t > 0n && now - t > ctx.settleNs;
+  const old = (t: bigint) => t > 0n && now - t > ctx.settleNs; // 0: not known (Bun's birthtime where there's none)
+  const born = ctx.births ? s.birthtimeNs : 0n;
   return {
-    birth: ctx.births && old(s.birthtimeNs) ? `${s.dev}:${s.birthtimeNs}` : null,
+    birth: old(born) ? `${s.dev}:${born}` : null,
     stamp: old(s.ctimeNs) ? `${s.dev}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : null,
   };
 }
