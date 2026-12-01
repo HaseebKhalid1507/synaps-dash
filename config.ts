@@ -11,6 +11,7 @@
 import { readFileSync, readdirSync, writeFileSync, existsSync, openSync, closeSync, renameSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { Fail } from "./protocol.ts";
+import { libcFlock, LOCK_EX, LOCK_NB, LOCK_UN } from "./flock.ts";
 
 /** Whose config: the host daemon's, as main.ts finds it. */
 export type ConfigCtx = {
@@ -97,21 +98,16 @@ function exposedValues(cfg: Map<string, string>): Record<string, string | null> 
   return out;
 }
 
-// flock via libc: the same advisory lock Synaps takes (fs4 → flock on Linux), so a socket
-// write and a TUI /settings write can't interleave their read-modify-write.
-const LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8;
-let flockFn: ((fd: number, op: number) => number) | null | undefined;
+// flock via libc (flock.ts): the same advisory lock Synaps takes (fs4 → flock on Linux), so a
+// socket write and a TUI /settings write can't interleave their read-modify-write.
+let flockWarned = false;
 function flock(log: (...a: unknown[]) => void): ((fd: number, op: number) => number) | null {
-  if (flockFn !== undefined) return flockFn;
-  try {
-    const { dlopen, FFIType } = require("bun:ffi");
-    const lib = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
-    flockFn = (fd, op) => lib.symbols.flock(fd, op);
-  } catch (e) {
-    log(`flock unavailable (${e}) — config writes disabled`);
-    flockFn = null;
+  const f = libcFlock();
+  if (!f && !flockWarned) {
+    flockWarned = true;
+    log("flock unavailable — config writes disabled");
   }
-  return flockFn;
+  return f;
 }
 async function withConfigLock<T>(c: ConfigCtx, dir: string, fn: () => T): Promise<T> {
   const f = flock(c.log);

@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { startTelemetry, telemetryConfig, type Telemetry } from "./telemetry/extension.ts";
 import { configSnapshot, readConfig, setConfig, type ConfigCtx } from "./config.ts";
 import { dispatch, METHOD_NAMES, PROTOCOL, SERVICE, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, type Deps } from "./protocol.ts";
-import { claim, serve, type Served } from "./socket.ts";
+import { claim, serve, type Owner, type Served } from "./socket.ts";
 
 const VERSION = "0.2.0";
 const log = (...a: unknown[]) => process.stderr.write(`[synaps-dash] ${a.map(String).join(" ")}\n`);
@@ -165,16 +165,23 @@ async function start() {
   }
   const profile = host.profile ?? null;
   const path = socketPath(profile);
+  let owner: Owner;
   try {
-    await claim(path);
+    owner = await claim(path);
   } catch (e) {
-    // a live server on it (another instance), or not a socket: leave it, stay dormant
+    // another instance owns it, a live server is on it, it isn't a socket, or the run dir isn't
+    // private: leave it all alone, stay dormant
     log(e instanceof Error ? e.message : String(e));
     return;
   }
 
   const cfg: ConfigCtx = { base: synapsBase(), profile, cwd: daemonCwd(), daemonPid: process.ppid, exe: host.exe ?? null, home: homedir(), boot: null, log };
-  cfg.boot = readConfig(cfg); // we're spawned right after the daemon loads its config
+  try {
+    cfg.boot = readConfig(cfg); // we're spawned right after the daemon loads its config
+  } catch (e) {
+    owner.release();
+    throw e;
+  }
   // The socket can't tell a caller on this machine from one forwarded to it (README, "config.set"),
   // so writes wait for the user's explicit say-so in the plugin config.
   const configSetOn = flagOn(pluginConfig.remote_config);
@@ -197,9 +204,9 @@ async function start() {
     onError: (e) => log(`request failed: ${e instanceof Error ? e.stack ?? e.message : e}`),
   };
   try {
-    served = serve(path, (line) => dispatch(line, deps), log);
+    served = serve(owner, (line) => dispatch(line, deps), log); // on a throw, the ownership is let go
   } catch (e) {
-    log(`cannot serve ${path}: ${e} — staying dormant`);
+    log(`cannot serve ${path}: ${e instanceof Error ? e.message : e} — staying dormant`);
     return;
   }
   log(`serving ${path} for daemon pid ${d.pid} (profile ${profile ?? "default"}); config.set ${configSetOn ? "on" : "off"}`);
