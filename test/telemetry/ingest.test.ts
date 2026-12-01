@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, statSync, utimesSync, symlinkSync, rmSync, openSync, closeSync } from "node:fs";
+import { appendFileSync, renameSync, writeFileSync, truncateSync, readFileSync, statSync, statfsSync, utimesSync, symlinkSync, rmSync, openSync, closeSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { openDb } from "../../telemetry/schema.ts";
@@ -162,12 +162,14 @@ test("double rotation between passes: the unread tail is counted in lost_bytes",
   writeFileSync(p, line(9));
   renameSync(p, p + ".1"); // rotation 2: the generation holding the unread tail is gone
   writeFileSync(p, line(10));
-  ingestOnce(db, roots);
-  const st = ingestOnce(db, roots); // 2nd pass without it → state dropped, loss counted
+  const st2 = ingestOnce(db, roots);
+  const st3 = ingestOnce(db, roots); // 2nd pass without it → state dropped, loss counted
   // a lower bound: the bytes we last saw unread (the dangling fx10 fragment); later appends were never seen
   const tailBytes = Buffer.byteLength(readFileSync(join(FIXTURES, "bella/cache/api-log.jsonl"), "utf8").split("\n").at(-1)!);
   expect(tailBytes).toBeGreaterThan(0);
-  expect(st.lost_bytes).toBe(tailBytes);
+  // Counted once, in pass 2 or 3 depending on the filesystem: ext4 gives the fresh file the dropped
+  // generation's inode (found replaced in pass 2), tmpfs doesn't (its state dropped in pass 3).
+  expect(st2.lost_bytes + st3.lost_bytes).toBe(tailBytes);
   expect(Number((db.query("SELECT value FROM meta WHERE key = 'lost_bytes'").get() as any).value)).toBe(tailBytes);
   expect(ids(db)).toContain("req_new9");
   expect(ids(db)).not.toContain("req_new8");
@@ -255,4 +257,392 @@ test("profile-aware local root (sessions + logs per profile; api-log and subagen
   expect(p.sessionsDir).toBe(join(d.logsDir, "webproto", "sessions"));
   expect(p.logsDir).toBe(join(d.logsDir, "webproto"));
   expect([p.cacheDir, p.subagentsDir]).toEqual([d.cacheDir, d.subagentsDir]);
+});
+
+// ── generations and inode reuse ────────────────────────────────────────────────────────────
+// Ingest knows a generation by (source, inode). ext4 hands a freed inode straight to the next
+// file created in the directory, so after a rotation the fresh log can sit on the inode of the
+// generation that was just dropped. Trace records of one runtime session share their first 64
+// bytes (schema + session id), and same-shape records have the same length: neither the head
+// nor the size tells the generations apart. The tests below put the store in that state
+// directly (`reuse`), so they don't depend on the filesystem; the last one rotates for real on
+// the checkout's own filesystem (ext4 here and on CI).
+
+const FX_TRACE = readFileSync(join(FIXTURES, "bella/cache/request-trace.jsonl"), "utf8").split("\n")[0];
+/** A fixture trace record with its ids changed (all after byte 64): same head, same length. */
+const trace = (n: number, session = "session-1-1793116800000") => {
+  expect(n).toBeGreaterThanOrEqual(100);
+  expect(n).toBeLessThan(1000);
+  return FX_TRACE.replace('"turn-1-1"', `"turn-1-${n}"`).replace('"req-1-1"', `"req-1-${n}"`).replace('"req_fx1"', `"req_p${n}"`).replace("session-1-1793116800000", session) + "\n";
+};
+const keys = (db: any) => (db.query("SELECT key FROM traces ORDER BY key").all() as any[]).map((r) => r.key);
+const TRACES = "bella:request-trace";
+/** A root holding nothing but a request-trace log. */
+function traceRoot(dir: string) {
+  const root = join(dir, "t");
+  mkdirSync(join(root, "cache"), { recursive: true });
+  return { roots: [resolveRoot("bella", root)], x: join(root, "cache", "request-trace.jsonl") };
+}
+/** Replace `x` with a new file (a new inode) holding `text`. */
+function newGeneration(x: string, text: string) {
+  writeFileSync(x + ".new", text);
+  renameSync(x + ".new", x);
+}
+/** Make the store's state for inode `old` the state of `x`'s inode: what ingest sees when the
+ *  filesystem gives the new generation the old one's inode. */
+function reuse(db: any, old: number, x: string) {
+  const r = db.query("UPDATE ingest_state SET inode = ? WHERE source = ? AND inode = ?").run(statSync(x).ino, TRACES, old);
+  expect(r.changes).toBe(1);
+}
+
+test("inode reuse, the same first 64 bytes, the same size: the new generation is read, exactly once, after a reopen too", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  expect(trace(101).slice(0, 64)).toBe(trace(103).slice(0, 64));
+  expect(trace(101).length).toBe(trace(103).length);
+  writeFileSync(x, trace(101));
+  let db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  const old = statSync(x).ino;
+  newGeneration(x, trace(103));
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect(keys(db)).toEqual(["req_p101", "req_p103"]);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  db.close();
+  db = openDb(sb.db);
+  const again = ingestOnce(db, roots);
+  expect([again.traces, again.bad_lines, again.lost_bytes]).toEqual([0, 0, 0]);
+  expect(keys(db)).toEqual(["req_p101", "req_p103"]);
+});
+
+test("inode reuse, the same first 64 bytes, a larger file: every record of the new generation is read", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101));
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const old = statSync(x).ino;
+  newGeneration(x, trace(103) + trace(104));
+  reuse(db, old, x);
+  expect(ingestOnce(db, roots).traces).toBe(2);
+  expect(keys(db)).toEqual(["req_p101", "req_p103", "req_p104"]);
+});
+
+test("inode reuse with an unread fragment left in the old generation: counted lost once, whether the head changed or not", () => {
+  for (const session of ["session-2-1793116900000", "session-1-1793116800000"]) {
+    sb = sandbox();
+    const { roots, x } = traceRoot(sb.dir);
+    const frag = trace(102).slice(0, 200); // a record still being written: never consumed
+    writeFileSync(x, trace(101) + frag);
+    const db = openDb(sb.db);
+    expect(ingestOnce(db, roots).traces).toBe(1);
+    const old = statSync(x).ino;
+    newGeneration(x, trace(105, session) + trace(106, session));
+    reuse(db, old, x);
+    const st = ingestOnce(db, roots);
+    expect([session, st.traces, st.lost_bytes]).toEqual([session, 2, 200]);
+    expect(ingestOnce(db, roots).lost_bytes).toBe(0);
+    expect(Number((db.query("SELECT value FROM meta WHERE key = 'lost_bytes'").get() as any).value)).toBe(200);
+    expect(keys(db)).toEqual(["req_p101", "req_p105", "req_p106"]);
+    sb.done();
+    sb = null;
+  }
+});
+
+test("a generation gone for two passes (its inode never reused): its unread fragment is counted once, when its state is dropped", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + trace(102).slice(0, 150));
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  renameSync(x, join(sb.dir, "parked")); // out of the source, still allocated: nothing can take its inode
+  const a = ingestOnce(db, roots);
+  const b = ingestOnce(db, roots);
+  const c = ingestOnce(db, roots);
+  expect([a.lost_bytes, b.lost_bytes, c.lost_bytes]).toEqual([0, 150, 0]);
+  expect((db.query("SELECT COUNT(*) n FROM ingest_state WHERE source = ?").get(TRACES) as any).n).toBe(0);
+});
+
+test("a generation that grew, or was rotated to .1, is continued from its offset, not read again", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n" + trace(102));
+  const db = openDb(sb.db);
+  expect([ingestOnce(db, roots).bad_lines]).toEqual([1]);
+  appendFileSync(x, trace(103));
+  const grew = ingestOnce(db, roots);
+  expect([grew.traces, grew.bad_lines]).toEqual([1, 0]); // a re-read would count the bad line again
+  appendFileSync(x, trace(104));
+  renameSync(x, x + ".1");
+  writeFileSync(x, trace(105));
+  const rotated = ingestOnce(db, roots);
+  expect([rotated.traces, rotated.bad_lines, rotated.lost_bytes]).toEqual([2, 0, 0]);
+  expect(keys(db)).toEqual(["req_p101", "req_p102", "req_p103", "req_p104", "req_p105"]);
+});
+
+test("state from before generation fingerprints (an upgraded store) is not trusted: the file is read again from 0, nothing counted lost", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n" + trace(102).slice(0, 90)); // a fragment: was it lost? can't be told
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const old = statSync(x).ino;
+  // the old version skipped this generation: it took the reused inode's offset as its own
+  newGeneration(x, trace(103) + "not json\n");
+  reuse(db, old, x);
+  db.run("UPDATE ingest_state SET prefix = NULL");
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.bad_lines, st.lost_bytes]).toEqual([1, 1, 0]); // recovered, by a read from 0
+  expect(keys(db)).toEqual(["req_p101", "req_p103"]);
+  const next = ingestOnce(db, roots);
+  expect([next.traces, next.bad_lines]).toEqual([0, 0]); // fingerprinted now: continued, not re-read
+});
+
+test("records that end alike (no provider id, as codex traces) are told apart", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const bare = (n: number) => trace(n).replace(`"provider_request_id":"req_p${n}",`, `"provider_request_id":null,`);
+  expect(bare(101).slice(-120)).toBe(bare(103).slice(-120)); // the same last 120 bytes
+  expect(bare(101).slice(0, 64)).toBe(bare(103).slice(0, 64));
+  expect(bare(101).length).toBe(bare(103).length);
+  writeFileSync(x, bare(101));
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  const old = statSync(x).ino;
+  newGeneration(x, bare(103));
+  reuse(db, old, x);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  expect((db.query("SELECT local_request_id FROM traces ORDER BY local_request_id").all() as any[]).map((r) => r.local_request_id)).toEqual(["req-1-101", "req-1-103"]);
+});
+
+test("a generation that differs only in its first record (the same last 4 KiB) is read again", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const rest = Array.from({ length: 12 }, (_, i) => trace(110 + i)).join("");
+  expect(rest.length).toBeGreaterThan(4096);
+  writeFileSync(x, trace(101) + rest);
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(13);
+  const old = statSync(x).ino;
+  newGeneration(x, trace(150, "session-9-1793116999999") + rest); // another first record, the same last 4 KiB
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(keys(db)).toContain("req_p150");
+});
+
+/** A long trace record of a valid shape (review round 2's probe): the fixture with its ids and
+ *  send time changed, a null provider id and 100 network retries. The ids sit between the first
+ *  64 bytes and the last 4 KiB, so two of these differ nowhere a sample of either end looks. */
+const longTrace = (n: number) => {
+  const d = JSON.parse(FX_TRACE);
+  d.turn_id = `turn-1-${n}`;
+  d.request_id = `req-probe-${n}`;
+  d.outcome.timings.send_start_unix_ms = 1793116797000 + n * 1000;
+  d.outcome.retries = Array.from({ length: 100 }, (_, i) => ({ attempt: i + 1, class: "network", delay_ms: 64000 }));
+  d.outcome.provider_request_id = null;
+  d.outcome.stop_reason = "end_turn";
+  return JSON.stringify(d) + "\n";
+};
+const probeIds = (db: any) => (db.query("SELECT local_request_id FROM traces ORDER BY local_request_id").all() as any[]).map((r) => r.local_request_id);
+/** Same length, the same first 64 bytes and the same last 4 KiB: only the middle tells them apart. */
+function alikeAtTheEnds(a: string, b: string) {
+  expect(a.length).toBe(b.length);
+  expect(a.length).toBeGreaterThan(64 + 4096);
+  expect(a.slice(0, 64)).toBe(b.slice(0, 64));
+  expect(a.slice(-4096)).toBe(b.slice(-4096));
+  expect(a).not.toBe(b);
+}
+
+test("a generation that differs only between its first 64 bytes and its last 4 KiB (long records, null provider id) is read, once, after a reopen too", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  alikeAtTheEnds(longTrace(101), longTrace(103));
+  writeFileSync(x, longTrace(101));
+  let db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(1);
+  const old = statSync(x).ino;
+  newGeneration(x, longTrace(103));
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
+  db.close();
+  db = openDb(sb.db);
+  const again = ingestOnce(db, roots);
+  expect([again.traces, again.bad_lines, again.lost_bytes]).toEqual([0, 0, 0]);
+  expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-103"]);
+});
+
+test("several records: the same first record and the same trailing records around a changed middle one is another generation", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const ends = Array.from({ length: 8 }, (_, i) => trace(120 + i)).join(""); // over 4 KiB, the same in both
+  const a = trace(101) + trace(102) + ends, b = trace(101) + trace(150) + ends;
+  alikeAtTheEnds(a, b);
+  writeFileSync(x, a);
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).traces).toBe(10);
+  const old = statSync(x).ino;
+  newGeneration(x, b);
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 0]);
+  expect(keys(db)).toContain("req_p150");
+  expect(keys(db).length).toBe(11);
+});
+
+test("a larger replacement, alike at both ends of the old offset: its middle and everything after are read", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, longTrace(101));
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const old = statSync(x).ino;
+  newGeneration(x, longTrace(103) + longTrace(104) + trace(105));
+  reuse(db, old, x);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([3, 0]);
+  expect(probeIds(db)).toEqual(["req-1-105", "req-probe-101", "req-probe-103", "req-probe-104"]);
+});
+
+// The checkout's filesystem, not TMPDIR (tmpfs here): the case the review reproduced on ext4.
+const DISK = join(import.meta.dir, "..", "..", ".test-disk");
+const EXT4 = 0xef53;
+
+test("real rotations on the checkout's filesystem: a fresh log on a reused inode is read (ext4 reuses it)", () => {
+  mkdirSync(DISK, { recursive: true });
+  // ext4 usually hands the freed inode straight back, but a file created meanwhile by anything
+  // else on the filesystem can take it first: try until it happens; every try must read all
+  let tries = 0, reused = 0;
+  for (; tries < 25 && !reused; tries++) {
+    const dir = mkdtempSync(join(DISK, "ingest-"));
+    try {
+      const { roots, x } = traceRoot(dir);
+      const db = openDb(join(dir, "t.db"));
+      writeFileSync(x, trace(101));
+      ingestOnce(db, roots);
+      const first = statSync(x).ino;
+      renameSync(x, x + ".1"); // rotation 1
+      writeFileSync(x, trace(102));
+      renameSync(x, x + ".1"); // rotation 2: record 1's generation is dropped, its inode freed
+      writeFileSync(x, trace(103)); // …and on ext4 the fresh log usually gets that inode
+      if (statSync(x).ino === first) reused++;
+      expect(ingestOnce(db, roots).traces).toBe(2);
+      expect(keys(db)).toEqual(["req_p101", "req_p102", "req_p103"]);
+      db.close();
+      const again = openDb(join(dir, "t.db"));
+      expect(ingestOnce(again, roots).traces).toBe(0);
+      expect(keys(again)).toEqual(["req_p101", "req_p102", "req_p103"]);
+      again.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (statfsSync(DISK).type === EXT4) expect(reused).toBe(1); // the case was met, not skipped
+  else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
+});
+
+test("real rotations, long records alike at both ends: the generation on the reused inode is read (the review's ext4 probe)", () => {
+  mkdirSync(DISK, { recursive: true });
+  let tries = 0, reused = 0;
+  for (; tries < 25 && !reused; tries++) {
+    const dir = mkdtempSync(join(DISK, "ingest-"));
+    try {
+      const { roots, x } = traceRoot(dir);
+      const db = openDb(join(dir, "t.db"));
+      writeFileSync(x, longTrace(101));
+      ingestOnce(db, roots);
+      const first = statSync(x).ino;
+      renameSync(x, x + ".1");
+      writeFileSync(x, longTrace(102));
+      renameSync(x, x + ".1");
+      writeFileSync(x, longTrace(103));
+      if (statSync(x).ino === first) reused++;
+      expect(ingestOnce(db, roots).traces).toBe(2);
+      expect(probeIds(db)).toEqual(["req-probe-101", "req-probe-102", "req-probe-103"]);
+      db.close();
+      const again = openDb(join(dir, "t.db"));
+      expect(ingestOnce(again, roots).traces).toBe(0);
+      expect(probeIds(again)).toEqual(["req-probe-101", "req-probe-102", "req-probe-103"]);
+      again.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (statfsSync(DISK).type === EXT4) expect(reused).toBe(1);
+  else console.log(`(not ext4: ${tries} tries, the inode reused in ${reused})`);
+});
+
+// Round 3's held files (Tails) are gone (review round 3): no file is held open between passes;
+// identity.test.ts has what proves an offset now, and that no pass leaves a file open.
+
+/** The files this process has open under `dir`. */
+const openUnder = (dir: string) => readdirSync("/proc/self/fd").map((f) => { try { return readlinkSync(`/proc/self/fd/${f}`); } catch { return ""; } }).filter((l) => l.startsWith(dir + "/"));
+
+test("cut below its offset (truncated in place): read again from 0, the unread counted lost", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  const frag = trace(102).slice(0, 150);
+  writeFileSync(x, trace(101) + trace(104) + frag);
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  const ino = statSync(x).ino;
+  truncateSync(x, 0);
+  appendFileSync(x, trace(105));
+  expect(statSync(x).ino).toBe(ino);
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.lost_bytes]).toEqual([1, 150]);
+  expect(keys(db)).toEqual(["req_p101", "req_p104", "req_p105"]);
+});
+
+test("the store's state decides (another writer, an older store): no proof, read again from 0; offset 0, from 0", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n");
+  const db = openDb(sb.db);
+  ingestOnce(db, roots);
+  db.run("UPDATE ingest_state SET prefix = NULL, birth = NULL, stamp = NULL"); // no proof: read again from 0, nothing lost
+  expect([ingestOnce(db, roots).bad_lines, ingestOnce(db, roots).bad_lines]).toEqual([1, 0]);
+  const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256 of nothing
+  db.run("UPDATE ingest_state SET offset = 0, prefix = ?, birth = NULL, stamp = NULL", [empty]); // offset 0: proved, from 0
+  const st = ingestOnce(db, roots);
+  expect([st.bad_lines, st.lost_bytes]).toEqual([1, 0]);
+});
+
+test("a pass that commits as it goes (over 5,000 lines): the saved prefix is the hash of what the last commit covers", () => {
+  sb = sandbox();
+  const root = join(sb.dir, "big");
+  mkdirSync(join(root, "cache"), { recursive: true });
+  const p = join(root, "cache", "api-log.jsonl");
+  writeFileSync(p, "not json\n" + Array.from({ length: 12_000 }, (_, i) => line(i)).join(""));
+  const roots = [resolveRoot("big", root)];
+  const db = openDb(sb.db);
+  expect(ingestOnce(db, roots).requests).toBe(12_000);
+  const fresh = ingestOnce(db, roots); // proved by content: a re-read would count the bad line again
+  expect([fresh.requests, fresh.bad_lines, fresh.lost_bytes, fresh.verify_bytes]).toEqual([0, 0, 0, statSync(p).size]);
+});
+
+test("a pass that fails while reading a file leaves it closed, and the saved prefix the hash of what its offset covers", () => {
+  sb = sandbox();
+  const { roots, x } = traceRoot(sb.dir);
+  writeFileSync(x, trace(101) + "not json\n");
+  const db = openDb(sb.db);
+  const refuse = () => db.run("CREATE TEMP TRIGGER no_traces BEFORE INSERT ON main.traces BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  refuse();
+  expect(ingestOnce(db, roots).errors).toBe(1);
+  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
+  db.run("DROP TRIGGER no_traces");
+  ingestOnce(db, roots);
+  appendFileSync(x, trace(102));
+  refuse();
+  const failed = ingestOnce(db, roots);
+  expect([failed.errors, failed.traces]).toEqual([1, 0]);
+  expect(openUnder(join(sb.dir, "t"))).toEqual([]);
+  db.run("DROP TRIGGER no_traces");
+  const st = ingestOnce(db, roots);
+  expect([st.traces, st.bad_lines]).toEqual([1, 0]);
+  const fresh = ingestOnce(db, roots); // the saved prefix must match the file
+  expect([fresh.traces, fresh.bad_lines, fresh.lost_bytes, fresh.verify_bytes]).toEqual([0, 0, 0, statSync(x).size]);
 });

@@ -1,0 +1,24 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bun-test:
+    # Linux: the socket tests read /proc and bind Unix sockets; the config lock is libc flock.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: bun test (telemetry store, routes, perf guard; the socket end to end)
+        # TMPDIR as the runner has it (ext4). ingest.test.ts also rotates for real under the
+        # checkout (.test-disk/), where ext4 reuses the dropped generation's inode.
+        run: bun test

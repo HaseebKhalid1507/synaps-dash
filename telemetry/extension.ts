@@ -1,6 +1,6 @@
 // Telemetry inside the synaps-dash extension: open the store, hand queries to
-// the HTTP layer, run ingest in a worker thread. Nothing here may throw into
-// the extension — any failure leaves telemetry disabled with a reason.
+// the HTTP layer, run ingest in a worker process (worker.ts). Nothing here may
+// throw into the extension — any failure leaves telemetry disabled with a reason.
 //
 // Profiles: only the default daemon (profile null) has telemetry on by default.
 // A profile daemon (sandbox, demo…) stays off unless its plugin config says
@@ -8,6 +8,8 @@
 // own <base>/<profile>/sessions — it never writes into the default store.
 
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Subprocess } from "bun";
 import { homedir, hostname } from "node:os";
 import { openDb } from "./schema.ts";
 import { TelemetryQuery, type Live } from "./query.ts";
@@ -16,8 +18,9 @@ import { localRoot, parseSources } from "./ingest.ts";
 export type TelemetryConfig = {
   enabled: boolean; dbPath: string; host: string; sources: string; profile?: string | null;
   intervalMs?: number; includeLocal?: boolean; releasesRepo?: string | null;
-  // test seams
-  workerUrl?: string; staleMs?: number; restartBaseMs?: number;
+  // test seams (workerUrl: the worker script, a path or file: URL; kill: how the watchdog kills a
+  // worker, which tests delay, as a worker in uninterruptible I/O dies only once the I/O ends)
+  workerUrl?: string; staleMs?: number; restartBaseMs?: number; kill?: (w: Subprocess) => void;
 };
 
 const dataDir = () => join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "synaps-telemetry");
@@ -71,7 +74,7 @@ export function startTelemetry(cfg: TelemetryConfig, log: (...a: unknown[]) => v
   }
   const roots = telemetryRoots(cfg);
   const staleMs = cfg.staleMs ?? 120_000, base = cfg.restartBaseMs ?? 5_000;
-  let worker: Worker | null = null, stopped = false, restarts = 0, spawns = 0, lastDelay = 0, lastBeat = Date.now();
+  let worker: Subprocess | null = null, stopped = false, restarts = 0, spawns = 0, lastDelay = 0, lastBeat = Date.now();
   let pending: ReturnType<typeof setTimeout> | null = null;
   const schedule = (why: string) => {
     if (stopped || pending) return;
@@ -79,45 +82,60 @@ export function startTelemetry(cfg: TelemetryConfig, log: (...a: unknown[]) => v
     log(`telemetry: worker ${why} — restarting in ${lastDelay / 1000}s`);
     pending = setTimeout(() => { pending = null; spawn(); }, lastDelay);
   };
+  const script = cfg.workerUrl?.startsWith("file:") ? fileURLToPath(cfg.workerUrl) : cfg.workerUrl ?? fileURLToPath(new URL("./worker.ts", import.meta.url));
+  // A worker is a process: when it exits, however it exits, the kernel closes everything it had
+  // open. Only the current worker is listened to: a replaced one's late words and its exit are
+  // not news (they must neither keep the watchdog quiet nor start another worker).
   const spawn = () => {
     if (stopped) return;
     try {
-      const w = new Worker(cfg.workerUrl ?? new URL("./worker.ts", import.meta.url).href);
+      const w: Subprocess = Bun.spawn([process.execPath, script], {
+        stdio: ["ignore", "ignore", "inherit"], // stdout is the extension's JSON-RPC: never the worker's
+        serialization: "json",
+        ipc(m: any) {
+          if (worker !== w) return;
+          lastBeat = Date.now();
+          if (m?.type === "pass") {
+            restarts = 0; // healthy again: the next failure backs off from the start
+            if (m.stats.ms > 2000 || m.stats.errors) log(`telemetry: ingest ${JSON.stringify(m.stats)}`);
+          } else if (m?.type === "error") log(`telemetry: ingest pass failed: ${m.error}`);
+        },
+        onExit(_p, code, signal) {
+          if (worker !== w) return;
+          worker = null;
+          schedule(`exited (${signal ?? `code ${code}`})`);
+        },
+      });
       worker = w;
       spawns++;
       lastBeat = Date.now();
-      w.addEventListener("message", (e: MessageEvent) => {
-        const m = e.data;
-        lastBeat = Date.now();
-        if (m?.type === "pass") {
-          restarts = 0; // healthy again: the next failure backs off from the start
-          if (m.stats.ms > 2000 || m.stats.errors) log(`telemetry: ingest ${JSON.stringify(m.stats)}`);
-        } else if (m?.type === "error") log(`telemetry: ingest pass failed: ${m.error}`);
-      });
-      w.addEventListener("error", (e: any) => log(`telemetry: worker error: ${e?.message ?? e}`));
-      w.addEventListener("close", () => {
-        if (worker === w) worker = null;
-        schedule("exited");
-      });
-      w.postMessage({ dbPath: cfg.dbPath, roots, intervalMs: cfg.intervalMs ?? 5000, releasesRepo: cfg.releasesRepo ?? null });
+      w.send({ dbPath: cfg.dbPath, roots, intervalMs: cfg.intervalMs ?? 5000, releasesRepo: cfg.releasesRepo ?? null });
     } catch (e) {
       log(`telemetry: cannot start ingest worker: ${e}`);
       schedule("failed to start");
     }
   };
-  // Watchdog: a worker that stops beating (wedged on I/O, stuck loop) is replaced.
+  // Watchdog: a worker that stops beating (wedged on I/O, stuck loop) is killed (SIGKILL: it may
+  // not be in a state to handle anything) and replaced.
   const dog = setInterval(() => {
     if (stopped || !worker || Date.now() - lastBeat < staleMs) return;
     const w = worker;
     worker = null;
-    try { w.terminate(); } catch {}
+    try { (cfg.kill ?? ((w) => w.kill("SIGKILL")))(w); } catch {}
     schedule(`silent for ${Math.round((Date.now() - lastBeat) / 1000)}s`);
   }, Math.min(15_000, Math.max(10, staleMs / 4)));
   spawn();
   log(`telemetry: ${cfg.dbPath} ← ${roots.map((r) => `${r.host}:${r.root}`).join(", ")}`);
   return {
     query, why: null,
-    stop() { stopped = true; clearInterval(dog); if (pending) clearTimeout(pending); try { worker?.terminate(); } catch {} },
+    stop() {
+      stopped = true;
+      clearInterval(dog);
+      if (pending) clearTimeout(pending);
+      const w = worker;
+      worker = null;
+      try { w?.kill("SIGKILL"); } catch {} // nothing to finish: a pass commits as it goes (SQLite, WAL)
+    },
     stats: () => ({ spawns, restarts, lastDelay }),
   };
 }

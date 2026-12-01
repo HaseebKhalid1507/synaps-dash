@@ -183,6 +183,19 @@ const MIGRATIONS: string[] = [
   `
   CREATE INDEX IF NOT EXISTS requests_unlinked ON requests(host, ts) WHERE runtime_session_id IS NULL;
   `,
+  // v4 (additive): the SHA-256 of the bytes a stream's offset covers, [0, offset): the proof that
+  // a file is the generation its offset was saved for (ingest.ts). Rows from before it have
+  // NULL: unproved, so the next pass reads those files again from 0 (INSERT OR IGNORE).
+  `
+  ALTER TABLE ingest_state ADD COLUMN prefix TEXT;
+  `,
+  // v5 (additive): what else proves a saved offset without reading the file (ingest.ts): its
+  // device and birth time ("dev:btime_ns"), and its status ("dev:size:mtime_ns:ctime_ns"), each
+  // only once older than the settle time. NULL: not known, nothing proved by it.
+  `
+  ALTER TABLE ingest_state ADD COLUMN birth TEXT;
+  ALTER TABLE ingest_state ADD COLUMN stamp TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
