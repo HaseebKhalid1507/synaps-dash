@@ -1,5 +1,5 @@
 // Every #[test] in agent-core/src/pricing.rs @ a9e9840c, ported 1:1 (same names, same cases);
-// below them, the OpenAI-row tests of pricing.rs @ 3a8427b1 (OpenAI cases only: the dash
+// below them, the OpenAI-row tests of pricing.rs @ 19c852bb (OpenAI cases only: the dash
 // ports no Gemini/xAI/Groq/Kimi rows).
 // u64 note: JS numbers are doubles, so u64::MAX is 2^64 (inexact). The Rust cases assert that
 // optional_split == split(billed5, billed1) and that the result is finite and > 0; both hold
@@ -115,7 +115,7 @@ test("an anthropic/-prefixed (and date-suffixed) model costs exactly what the ba
   }
 });
 
-// ── pricing.rs @ 3a8427b1: OpenAI rows ─────────────────────────────────────────────────────
+// ── pricing.rs @ 19c852bb: OpenAI rows ─────────────────────────────────────────────────────
 // assert_rates: (model, input, output, cached) per 1M at the base tier, on a 100k prompt.
 const assertRates = (cases: [string, number, number, number][]) => {
   for (const [m, input, output, cached] of cases) {

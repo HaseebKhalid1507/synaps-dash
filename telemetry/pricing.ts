@@ -1,7 +1,7 @@
 // USD cost of one model request — a straight port of SynapsCLI's pricing table:
 //   agent-runtime/crates/agent-core/src/pricing.rs @ a9e9840c (2026-10-10, "fix/pricing-table");
 //   the OpenAI section (openai_row, estimated_row, the provider-row cost path)
-//   @ 3a8427b1 (SynapsCLI fix/openai-telemetry-record, 2026-12-16).
+//   @ 19c852bb (SynapsCLI fix/openai-telemetry-record, 2026-12-16).
 // Keep it in lockstep with that file; it is the single source of truth.
 // Prices are USD per million tokens, API list price (an estimate, not an invoice).
 //
