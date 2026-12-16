@@ -66,7 +66,11 @@ export function parseApiLog(line: string | object, host: string): RequestRow | n
   let d: any = line;
   if (typeof line === "string") { try { d = JSON.parse(line); } catch { return null; } }
   if (!d || typeof d !== "object") return null;
-  const rid = str(d.request_id), ts = optNum(d.ts);
+  const ts = optNum(d.ts);
+  // The provider's request id; a record without one (broker-routed transports see no response
+  // headers) is keyed by the trace correlation ids that identify its attempt instead, never dropped.
+  const runtimeSid = str(d.runtime_session_id), traceRid = str(d.trace_request_id);
+  const rid = str(d.request_id) ?? (runtimeSid && traceRid ? `trace:${runtimeSid}/${traceRid}#${num(d.attempt) || 1}` : null);
   if (!rid || ts === null) return null;
   const u = d.usage ?? {};
   const input = num(u.input), output = num(u.output), cr = num(u.cache_read), cw = num(u.cache_write);
