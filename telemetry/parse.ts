@@ -1,6 +1,6 @@
 // Pure parsers: one source record in, one row out (or null). No I/O here.
 
-import { costOptionalSplit, cacheSavings, cacheNetSavings } from "./pricing.ts";
+import { costOptionalSplit, cacheSavings, cacheNetSavings, isPriced } from "./pricing.ts";
 import { local } from "./tz.ts";
 
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
@@ -22,7 +22,9 @@ export const cleanTitle = (t: string | null): string | null => {
 
 export type RequestRow = {
   request_id: string; host: string; ts: number; day: string; wd: number; hour: number;
-  model: string; attempt: number; ttft_ms: number | null; total_ms: number | null; stop: string | null;
+  // model: the display/group key (modelKey). price_model: the id as the producer wrote it,
+  // route prefix and all: the identity pricing reads (null when the record names none).
+  model: string; price_model: string | null; attempt: number; ttft_ms: number | null; total_ms: number | null; stop: string | null;
   // cw5m/cw1h: null when the record has no TTL split (then the aggregate is in cw_unknown)
   input: number; output: number; cache_read: number; cache_write: number; cw5m: number | null; cw1h: number | null; cw_unknown: number;
   ctx_messages: number | null; ctx_tools: number | null; system_bytes: number | null;
@@ -66,12 +68,19 @@ export function parseApiLog(line: string | object, host: string): RequestRow | n
   let d: any = line;
   if (typeof line === "string") { try { d = JSON.parse(line); } catch { return null; } }
   if (!d || typeof d !== "object") return null;
-  const rid = str(d.request_id), ts = optNum(d.ts);
+  const ts = optNum(d.ts);
+  // The provider's request id; a record without one (broker-routed transports see no response
+  // headers) is keyed by the trace correlation ids that identify its attempt instead, never dropped.
+  const runtimeSid = str(d.runtime_session_id), traceRid = str(d.trace_request_id);
+  const rid = str(d.request_id) ?? (runtimeSid && traceRid ? `trace:${runtimeSid}/${traceRid}#${num(d.attempt) || 1}` : null);
   if (!rid || ts === null) return null;
   const u = d.usage ?? {};
   const input = num(u.input), output = num(u.output), cr = num(u.cache_read), cw = num(u.cache_write);
   const c5 = optNum(u.cache_write_5m), c1 = optNum(u.cache_write_1h);
-  const model = modelKey(str(d.model));
+  // Pricing reads the routed id (pricing.rs: the route picks the provider's row); modelKey's
+  // bare key is for display and grouping only. A model the table cannot price (isPriced) costs
+  // what its producer reported, else 0 — never the Sonnet fallback guess — and saves nothing.
+  const routed = str(d.model), model = modelKey(routed), pm = routed ?? model, priced = isPriced(pm);
   // TTL split as pricing.rs bills it: known buckets kept, any remainder at 1h. No split at
   // all → TTL unknown (billed at 5m, like calculate_cost), recorded as unknown, not as 5m.
   const split = c5 !== null || c1 !== null;
@@ -94,7 +103,7 @@ export function parseApiLog(line: string | object, host: string): RequestRow | n
   const fixedClock = runtime !== null;
   return {
     request_id: rid, host, ts, day: L.day, wd: L.wd, hour: L.hour,
-    model, attempt: num(d.attempt) || 1,
+    model, price_model: routed, attempt: num(d.attempt) || 1,
     ttft_ms: fixedClock && ttft !== null && ttft > 0 ? ttft : null,
     timing_v2: fixedClock ? 1 : 0,
     total_ms: optNum(d.total_ms), stop: str(d.stop_reason),
@@ -103,9 +112,9 @@ export function parseApiLog(line: string | object, host: string): RequestRow | n
     worker: isWorker, keepwarm: d.keepwarm === true ? 1 : 0,
     miss_reason: str(d.cache_diag?.miss_reason), missed_tokens: optNum(d.cache_diag?.missed_tokens),
     refusal_retries: num(d.refusal_retries_used),
-    cost: costOptionalSplit(model, input, output, cr, cw, c5, c1),
-    saved: cacheSavings(model, input, cr, cw5 ?? cwu, cw1 ?? 0),
-    saved_net: cacheNetSavings(model, input, cr, cw5 ?? cwu, cw1 ?? 0),
+    cost: priced ? costOptionalSplit(pm, input, output, cr, cw, c5, c1) : optNum(d.cost_usd) ?? 0,
+    saved: priced ? cacheSavings(pm, input, cr, cw5 ?? cwu, cw1 ?? 0) : 0,
+    saved_net: priced ? cacheNetSavings(pm, input, cr, cw5 ?? cwu, cw1 ?? 0) : 0,
     cost_reported: optNum(d.cost_usd),
     // #322 field names first (flat worker_agent / worker_handle), older guesses as fallbacks.
     // session_id = the persisted conversation id (sessions/<id>.json); workers carry
@@ -161,7 +170,7 @@ export function parseLegacy(line: string): LegacyRow | null {
 }
 
 export type SessionRow = {
-  id: string; title: string | null; title_raw: string | null; model: string; created: number; updated: number;
+  id: string; title: string | null; title_raw: string | null; model: string; price_model: string | null; created: number; updated: number;
   input: number; output: number; cache_read: number | null; cache_write: number | null; cost: number | null; message_count: number | null;
 };
 
@@ -176,7 +185,7 @@ export function parseSession(text: string): SessionRow | null {
   const created = Date.parse(d.created_at), updated = Date.parse(d.updated_at ?? d.created_at);
   if (!Number.isFinite(created)) return null;
   return {
-    id: d.id, title: cleanTitle(str(d.title) ?? str(d.name)), title_raw: str(d.title) ?? str(d.name), model: modelKey(str(d.model)), created, updated: Number.isFinite(updated) ? updated : created,
+    id: d.id, title: cleanTitle(str(d.title) ?? str(d.name)), title_raw: str(d.title) ?? str(d.name), model: modelKey(str(d.model)), price_model: str(d.model), created, updated: Number.isFinite(updated) ? updated : created,
     input: num(d.total_input_tokens), output: num(d.total_output_tokens),
     // older session files predate the cache totals: unknown, not zero
     cache_read: optNum(d.total_cache_read_tokens), cache_write: optNum(d.total_cache_creation_tokens), cost: optNum(d.session_cost), message_count: optNum(d.message_count), // missing cost = unknown (null), not $0

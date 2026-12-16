@@ -196,6 +196,16 @@ const MIGRATIONS: string[] = [
   ALTER TABLE ingest_state ADD COLUMN birth TEXT;
   ALTER TABLE ingest_state ADD COLUMN stamp TEXT;
   `,
+  // v6 (additive): the model id as its producer wrote it, route prefix and all
+  // (`openai-codex/gpt-6.3-astra`): the identity pricing reads, since pricing.rs picks a
+  // provider's row by the route. `model` stays the display/group key (modelKey). NULL on rows
+  // from before v6: price from `model`. That is exact for requests (api-log only held
+  // Anthropic-transport records before SynapsCLI #479, and their ids price the same bare); an
+  // older session copy of a non-Claude model is left unpriced until its file is read again.
+  `
+  ALTER TABLE requests ADD COLUMN price_model TEXT;
+  ALTER TABLE session_copies ADD COLUMN price_model TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

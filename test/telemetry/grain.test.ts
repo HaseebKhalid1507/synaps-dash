@@ -146,7 +146,7 @@ describe("origin first, then grain on the origin host only", () => {
     const db = q2.db;
     db.query(`INSERT INTO requests SELECT 'linked1', host, ts, day, wd, hour, model, attempt, ttft_ms, total_ms, stop, input, output, cache_read, cache_write, cw5m, cw1h, cw_unknown,
       ctx_messages, ctx_tools, system_bytes, worker, keepwarm, miss_reason, missed_tokens, refusal_retries, cost, saved, saved_net, cost_reported,
-      'gap', turn_id, 'session-1-1', trace_request_id, 1, agent, handle, parent_session, parent_runtime_session_id, 'gap' FROM requests WHERE request_id = 'b1'`).run();
+      'gap', turn_id, 'session-1-1', trace_request_id, 1, agent, handle, parent_session, parent_runtime_session_id, 'gap', price_model FROM requests WHERE request_id = 'b1'`).run();
     rebuildSessions(db);
     expect(row("gap").grain).toBe("request");
   });
