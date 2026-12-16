@@ -1,6 +1,6 @@
 // Every #[test] in agent-core/src/pricing.rs @ a9e9840c, ported 1:1 (same names, same cases);
-// below them, the OpenAI-row tests of pricing.rs @ 19c852bb (OpenAI cases only: the dash
-// ports no Gemini/xAI/Groq/Kimi rows).
+// below them, every provider-row test of pricing.rs @ SynapsCLI #479 (OpenAI, Gemini, xAI,
+// Groq, Kimi rows, their long tiers, has_list_price and OpenAI's cache-write price).
 // u64 note: JS numbers are doubles, so u64::MAX is 2^64 (inexact). The Rust cases assert that
 // optional_split == split(billed5, billed1) and that the result is finite and > 0; both hold
 // with doubles because every intermediate stays finite and remainder clamps at 0 like
@@ -8,6 +8,7 @@
 import { test, expect } from "bun:test";
 import { cost, costSplit, costOptionalSplit, cacheReadMultiplier, isLegacyOpus } from "../../telemetry/pricing.ts";
 import { parseApiLog } from "../../telemetry/parse.ts";
+import * as P from "../../telemetry/pricing.ts";
 import { relaxTimeouts } from "./helpers.ts";
 
 relaxTimeouts();
@@ -115,7 +116,7 @@ test("an anthropic/-prefixed (and date-suffixed) model costs exactly what the ba
   }
 });
 
-// ── pricing.rs @ 19c852bb: OpenAI rows ─────────────────────────────────────────────────────
+// ── pricing.rs @ SynapsCLI #479: provider rows ─────────────────────────────────────────────
 // assert_rates: (model, input, output, cached) per 1M at the base tier, on a 100k prompt.
 const assertRates = (cases: [string, number, number, number][]) => {
   for (const [m, input, output, cached] of cases) {
@@ -123,8 +124,29 @@ const assertRates = (cases: [string, number, number, number][]) => {
     near(cost(m, 0, 1_000_000, 0, 0), output);
     near(cost(m, 0, 0, 100_000, 0) * 10, cached);
     near(cacheReadMultiplier(m), cached / input, 1e-12);
+    expect(P.hasListPrice(m)).toBe(true);
   }
 };
+
+test("has_list_price_is_false_only_for_the_fallback", () => {
+  for (const m of ["claude-sonnet-4-6", "anthropic/claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5", "inferx/deepseek-v4-flash"]) expect(P.hasListPrice(m)).toBe(true);
+  for (const m of ["gpt-99-turbo", "openai/gpt-5", "z-ai/glm-5.2", ""]) expect(P.hasListPrice(m)).toBe(false);
+});
+
+test("a_long_context_tier_between_two_prompt_sizes_is_seen", () => {
+  const d = P.promptPriceTierDiffers;
+  // Haiku 5.5: over 100,000 prompt tokens.
+  expect(d("claude-haiku-5-5", 90_000, 400_000)).toBe(true);
+  expect(d("claude-haiku-5-5", 100_000, 100_001)).toBe(true);
+  expect(d("claude-haiku-5-5", 90_000, 100_000)).toBe(false);
+  expect(d("claude-haiku-5-5", 150_000, 400_000)).toBe(false);
+  // Flat and unknown models have none.
+  expect(d("claude-opus-5-5", 90_000, 900_000)).toBe(false);
+  expect(d("claude-haiku-4-5", 90_000, 900_000)).toBe(false);
+  expect(d("no-such-model", 1, 900_000)).toBe(false);
+  // A provider row with a long tier.
+  expect(d("google/gemini-2.5-pro", 1_000, 900_000)).toBe(true);
+});
 
 test("openai_rows_at_api_list_price", () => assertRates([
   ["openai-codex/gpt-5.5", 5, 30, 0.5],
@@ -137,9 +159,33 @@ test("openai_rows_at_api_list_price", () => assertRates([
   ["github-copilot/gpt-5-mini", 0.25, 2, 0.025],
 ]));
 
+test("gemini_rows_at_api_list_price", () => assertRates([
+  ["google/gemini-2.5-flash", 0.3, 2.5, 0.03],
+  ["google-gemini/gemini-2.5-pro", 1.25, 10, 0.125],
+  ["google-gemini/gemini-3-flash-preview", 0.5, 3, 0.05],
+  ["google-gemini/gemini-3.1-flash-lite", 0.25, 1.5, 0.025],
+  ["github-copilot/gemini-3.1-pro-preview", 2, 12, 0.2],
+]));
+
+test("xai_groq_and_kimi_rows_at_list_price", () => assertRates([
+  ["xai-auth/grok-4.7", 2, 6, 0.5],
+  ["xai-auth/grok-4.5-latest", 2, 6, 0.3],
+  ["xai-auth/grok-4.20-0309-non-reasoning", 1.25, 2.5, 0.2],
+  ["groq/openai/gpt-oss-120b", 0.15, 0.6, 0.075],
+  ["groq/openai/gpt-oss-20b", 0.075, 0.3, 0.0375],
+  ["kimi/kimi-k3.1-pro", 2, 10, 0.2],
+  ["kimi/kimi-k3", 3, 15, 0.3],
+  ["kimi/kimi-k2.6", 0.95, 4, 0.16],
+]));
+
 test("long_context_tier_moves_the_whole_request", () => {
-  // (model, last base-tier prompt, base (in, out, cached), long (in, out, cached)) — OpenAI case.
-  for (const [m, edge, base, long] of [["openai-codex/gpt-5.5", 272_000, [5, 30, 0.5], [10, 45, 1]]] as [string, number, number[], number[]][]) {
+  // (model, last base-tier prompt, base (in, out, cached), long (in, out, cached))
+  for (const [m, edge, base, long] of [
+    ["openai-codex/gpt-5.5", 272_000, [5, 30, 0.5], [10, 45, 1]],
+    ["google-gemini/gemini-2.5-pro", 200_000, [1.25, 10, 0.125], [2.5, 15, 0.25]],
+    ["github-copilot/gemini-3.1-pro-preview", 200_000, [2, 12, 0.2], [4, 18, 0.4]],
+    ["xai-auth/grok-4.7", 199_999, [2, 6, 0.5], [4, 12, 1]],
+  ] as [string, number, number[], number[]][]) {
     for (const [prompt, [i, o, c]] of [[edge, base], [edge + 1, long]] as [number, number[]][]) {
       // Half the prompt cached; 1M output.
       const read = Math.floor(prompt / 2), fresh = prompt - read;
@@ -151,14 +197,17 @@ test("long_context_tier_moves_the_whole_request", () => {
 });
 
 test("unlisted_or_misrouted_provider_ids_keep_the_fallback", () => {
-  // OpenAI-relevant cases. DEVIATION: pricing.rs keeps bare `gpt-5.5` on the fallback ("missing
-  // route prefix"); the store keys models bare (modelKey), so the dash prices it at its OpenAI row.
-  for (const m of ["openai/gpt-oss-120b", "openrouter/openai/gpt-5.5", "kimi/gpt-5.5", "google-gemini/gemini-3.5-flash", "xai-auth/grok-latest"]) {
+  for (const m of [
+    // Offered by Synaps but not on the provider's price page.
+    "google-gemini/gemini-3.5-flash", "google-gemini/gemini-3-pro-preview", "xai-auth/grok-latest",
+    "groq/llama-3.3-70b-versatile", "kimi-code/kimi-for-coding",
+    // Right ID, wrong or missing route prefix.
+    "openai/gpt-oss-120b", "gpt-5.5", "openrouter/openai/gpt-5.5", "kimi/gpt-5.5",
+  ]) {
+    expect(P.hasListPrice(m)).toBe(false);
     near(cost(m, 1_000_000, 1_000_000, 1_000_000, 0), 18.3);
     expect(cacheReadMultiplier(m)).toBe(0.1);
   }
-  // (2M prompt tokens: gpt-5.5's long tier.)
-  near(cost("gpt-5.5", 1_000_000, 1_000_000, 1_000_000, 0), 10 + 45 + 1);
 });
 
 test("claude_prices_unchanged_on_provider_routes", () => {
@@ -198,4 +247,26 @@ test("codex_spark_costs_like_its_family_row_but_is_not_listed", () => {
   for (const [i, o, r] of [[1_000_000, 0, 0], [0, 1_000_000, 0], [0, 0, 1_000_000], [123, 456, 789]]) near(cost(m, i, o, r, 0), cost(family, i, o, r, 0), 1e-12);
   near(cost(m, 1_000_000, 1_000_000, 1_000_000, 0), 1.75 + 14 + 0.175);
   expect(cacheReadMultiplier(m)).toBe(cacheReadMultiplier(family));
+});
+
+test("openai_cache_writes_bill_at_the_listed_write_price", () => {
+  // 100K writes: $ = write price / 10. GPT-5.6 and later: 1.25x input.
+  for (const [m, write] of [
+    ["openai-codex/gpt-6.3-astra", 10], ["openai-codex/gpt-6.2-astra", 10], ["openai-codex/gpt-6-astra", 12.5],
+    ["openai-codex/gpt-6.2-sol", 2.5], ["github-copilot/gpt-6.1-sol", 2.5], ["openai-codex/gpt-6-sol", 2.5],
+    ["openai-codex/gpt-6.1-terra", 1.25], ["openai-codex/gpt-6-luna", 0.125], ["openai-codex/gpt-5.6-sol", 6.25],
+    ["openai-codex/gpt-5.6-terra", 2.5], ["openai-codex/gpt-5.6-luna", 0.25],
+  ] as [string, number][]) near(cost(m, 0, 0, 0, 100_000), write / 10);
+  // Earlier models list no write price: a write is ordinary input.
+  for (const [m, input] of [
+    ["openai-codex/gpt-5.5", 5], ["github-copilot/gpt-5.4", 2.5], ["openai-codex/gpt-5.4-mini", 0.75],
+    ["openai-codex/gpt-5.3-codex", 1.75], ["openai-codex/gpt-5-mini", 0.25],
+  ] as [string, number][]) near(cost(m, 0, 0, 0, 100_000), input / 10);
+  // Writes count toward the prompt: 100K + 100K read + 72_001 written is the long tier.
+  near(cost("openai-codex/gpt-6.3-astra", 100_000, 0, 100_000, 72_001), 1.6 + 0.08 + 0.072_001 * 20);
+  near(costSplit("openai-codex/gpt-6.3-astra", 0, 0, 0, 0, 100_000), 1.0);
+  near(costOptionalSplit("openai-codex/gpt-5.5", 0, 0, 0, 100_000, null, 100_000), 0.5);
+  // Anthropic and the other providers' rows are unchanged.
+  near(costSplit("claude-sonnet-5", 0, 0, 0, 100_000, 100_000), 0.1 * 2 * 1.25 + 0.1 * 2 * 2);
+  near(costSplit("xai-auth/grok-4.7", 0, 0, 0, 50_000, 50_000), 0.05 * 2 * 1.25 + 0.05 * 2 * 2);
 });
