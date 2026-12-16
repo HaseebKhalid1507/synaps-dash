@@ -1,4 +1,6 @@
-// Every #[test] in agent-core/src/pricing.rs @ a9e9840c, ported 1:1 (same names, same cases).
+// Every #[test] in agent-core/src/pricing.rs @ a9e9840c, ported 1:1 (same names, same cases);
+// below them, the OpenAI-row tests of pricing.rs @ 3a8427b1 (OpenAI cases only: the dash
+// ports no Gemini/xAI/Groq/Kimi rows).
 // u64 note: JS numbers are doubles, so u64::MAX is 2^64 (inexact). The Rust cases assert that
 // optional_split == split(billed5, billed1) and that the result is finite and > 0; both hold
 // with doubles because every intermediate stays finite and remainder clamps at 0 like
@@ -111,4 +113,89 @@ test("an anthropic/-prefixed (and date-suffixed) model costs exactly what the ba
     expect(rec(a).model).toBe(rec(b).model);
     expect(rec(a).cost).toBe(rec(b).cost);
   }
+});
+
+// ── pricing.rs @ 3a8427b1: OpenAI rows ─────────────────────────────────────────────────────
+// assert_rates: (model, input, output, cached) per 1M at the base tier, on a 100k prompt.
+const assertRates = (cases: [string, number, number, number][]) => {
+  for (const [m, input, output, cached] of cases) {
+    near(cost(m, 100_000, 0, 0, 0) * 10, input);
+    near(cost(m, 0, 1_000_000, 0, 0), output);
+    near(cost(m, 0, 0, 100_000, 0) * 10, cached);
+    near(cacheReadMultiplier(m), cached / input, 1e-12);
+  }
+};
+
+test("openai_rows_at_api_list_price", () => assertRates([
+  ["openai-codex/gpt-5.5", 5, 30, 0.5],
+  ["openai-codex/gpt-6.1-sol", 2, 10, 0.1],
+  ["openai-codex/gpt-6-astra", 10, 50, 1],
+  ["openai-codex/gpt-5.6-luna", 0.2, 1.2, 0.02],
+  ["openai-codex/gpt-5.4-mini", 0.75, 4.5, 0.075],
+  ["github-copilot/gpt-5.4", 2.5, 15, 0.25],
+  ["github-copilot/gpt-5.3-codex", 1.75, 14, 0.175],
+  ["github-copilot/gpt-5-mini", 0.25, 2, 0.025],
+]));
+
+test("long_context_tier_moves_the_whole_request", () => {
+  // (model, last base-tier prompt, base (in, out, cached), long (in, out, cached)) — OpenAI case.
+  for (const [m, edge, base, long] of [["openai-codex/gpt-5.5", 272_000, [5, 30, 0.5], [10, 45, 1]]] as [string, number, number[], number[]][]) {
+    for (const [prompt, [i, o, c]] of [[edge, base], [edge + 1, long]] as [number, number[]][]) {
+      // Half the prompt cached; 1M output.
+      const read = Math.floor(prompt / 2), fresh = prompt - read;
+      near(cost(m, fresh, 1_000_000, read, 0), (fresh / 1e6) * i + (read / 1e6) * c + o);
+    }
+  }
+  // A flat row never changes tier.
+  near(cost("openai-codex/gpt-5.4-mini", 1_000_000, 0, 0, 0), 0.75);
+});
+
+test("unlisted_or_misrouted_provider_ids_keep_the_fallback", () => {
+  // OpenAI-relevant cases. DEVIATION: pricing.rs keeps bare `gpt-5.5` on the fallback ("missing
+  // route prefix"); the store keys models bare (modelKey), so the dash prices it at its OpenAI row.
+  for (const m of ["openai/gpt-oss-120b", "openrouter/openai/gpt-5.5", "kimi/gpt-5.5", "google-gemini/gemini-3.5-flash", "xai-auth/grok-latest"]) {
+    near(cost(m, 1_000_000, 1_000_000, 1_000_000, 0), 18.3);
+    expect(cacheReadMultiplier(m)).toBe(0.1);
+  }
+  // (2M prompt tokens: gpt-5.5's long tier.)
+  near(cost("gpt-5.5", 1_000_000, 1_000_000, 1_000_000, 0), 10 + 45 + 1);
+});
+
+test("claude_prices_unchanged_on_provider_routes", () => {
+  for (const [m, want] of [["github-copilot/claude-opus-4.8", 30], ["github-copilot/claude-sonnet-4.6", 18], ["anthropic/claude-sonnet-5", 12], ["claude-haiku-4-5", 6]] as [string, number][]) {
+    near(cost(m, 1_000_000, 1_000_000, 0, 0), want);
+    expect(cacheReadMultiplier(m)).toBe(0.1);
+  }
+});
+
+test("current_openai_rows_at_list_price_with_their_long_tier", () => {
+  assertRates([
+    ["openai-codex/gpt-6.3-astra", 8, 40, 0.4],
+    ["openai-codex/gpt-6.2-astra", 8, 40, 0.4],
+    ["openai-codex/gpt-6.2-sol", 2, 10, 0.1],
+    ["openai-codex/gpt-6.1-terra", 1, 5, 0.05],
+    ["openai-codex/gpt-6-sol", 2, 10, 0.2],
+    ["openai-codex/gpt-6-luna", 0.1, 0.5, 0.01],
+    ["openai-codex/gpt-5.6-sol", 5, 30, 0.5],
+  ]);
+  for (const [m, [i, o, c]] of [
+    ["openai-codex/gpt-6.3-astra", [16, 60, 0.8]],
+    ["openai-codex/gpt-6.2-astra", [16, 60, 0.8]],
+    ["openai-codex/gpt-6.2-sol", [4, 15, 0.2]],
+    ["openai-codex/gpt-6.1-terra", [2, 7.5, 0.1]],
+    ["openai-codex/gpt-6-sol", [4, 15, 0.4]],
+    ["openai-codex/gpt-6-luna", [0.2, 0.75, 0.02]],
+    ["openai-codex/gpt-5.6-sol", [10, 45, 1]],
+  ] as [string, number[]][]) {
+    // A 272,001-token prompt, half of it cached, and 1M output.
+    const [fresh, read] = [136_001, 136_000];
+    near(cost(m, fresh, 1_000_000, read, 0), (fresh / 1e6) * i + (read / 1e6) * c + o);
+  }
+});
+
+test("codex_spark_costs_like_its_family_row_but_is_not_listed", () => {
+  const [m, family] = ["openai-codex/gpt-5.3-codex-spark", "openai-codex/gpt-5.3-codex"];
+  for (const [i, o, r] of [[1_000_000, 0, 0], [0, 1_000_000, 0], [0, 0, 1_000_000], [123, 456, 789]]) near(cost(m, i, o, r, 0), cost(family, i, o, r, 0), 1e-12);
+  near(cost(m, 1_000_000, 1_000_000, 1_000_000, 0), 1.75 + 14 + 0.175);
+  expect(cacheReadMultiplier(m)).toBe(cacheReadMultiplier(family));
 });
