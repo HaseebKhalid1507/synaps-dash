@@ -68,7 +68,7 @@ import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { createHash, type Hash } from "node:crypto";
 import { parseLine, parseApiLog, parseTrace, parseLegacy, parseSession, parseWorkerHead, archiveRefs, type RequestRow, type TraceRow } from "./parse.ts";
-import { cacheSavings, cacheNetSavings } from "./pricing.ts";
+import { cacheSavings, cacheNetSavings, isPriced } from "./pricing.ts";
 import { dayOf } from "./tz.ts";
 import { metaGet, metaSet } from "./schema.ts";
 import { rebuildRollupDays } from "./rollup.ts";
@@ -181,7 +181,7 @@ function prepare(db: Database) {
     req: db.prepare(`INSERT OR IGNORE INTO requests VALUES (
       $request_id,$host,$ts,$day,$wd,$hour,$model,$attempt,$ttft_ms,$total_ms,$stop,$input,$output,$cache_read,$cache_write,$cw5m,$cw1h,$cw_unknown,
       $ctx_messages,$ctx_tools,$system_bytes,$worker,$keepwarm,$miss_reason,$missed_tokens,$refusal_retries,$cost,$saved,$saved_net,$cost_reported,
-      $session_id,$turn_id,$runtime_session_id,$trace_request_id,$timing_v2,$agent,$handle,$parent_session,$parent_runtime_session_id,$sid)`),
+      $session_id,$turn_id,$runtime_session_id,$trace_request_id,$timing_v2,$agent,$handle,$parent_session,$parent_runtime_session_id,$sid,$price_model)`),
     trace: db.prepare(`INSERT OR IGNORE INTO traces VALUES (
       $key,$host,$ts,$session_id,$turn_id,$local_request_id,$attempt,$provider_request_id,$model,$wire_bytes,$message_count,$tool_count,
       $headers_ms,$first_byte_ms,$first_event_ms,$stream_end_ms,$retries,$losses,$http_status,$stop)`),
@@ -193,10 +193,10 @@ function prepare(db: Database) {
         prefix=excluded.prefix, birth=excluded.birth, stamp=excluded.stamp`),
     fileGet: db.prepare(`SELECT mtime, size FROM file_state WHERE path = ?`),
     filePut: db.prepare(`INSERT INTO file_state VALUES (?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, status=excluded.status`),
-    copy: db.prepare(`INSERT INTO session_copies VALUES ($host,$id,$path,$mtime,$title,$title_raw,$model,$created,$updated,$input,$output,$cache_read,$cache_write,$cost,$message_count)
+    copy: db.prepare(`INSERT INTO session_copies VALUES ($host,$id,$path,$mtime,$title,$title_raw,$model,$created,$updated,$input,$output,$cache_read,$cache_write,$cost,$message_count,$price_model)
       ON CONFLICT(host, id) DO UPDATE SET path=excluded.path, mtime=excluded.mtime, title=excluded.title, title_raw=excluded.title_raw, model=excluded.model, created=excluded.created,
         updated=excluded.updated, input=excluded.input, output=excluded.output, cache_read=excluded.cache_read, cache_write=excluded.cache_write,
-        cost=excluded.cost, message_count=excluded.message_count
+        cost=excluded.cost, message_count=excluded.message_count, price_model=excluded.price_model
       WHERE excluded.path = session_copies.path OR excluded.updated >= session_copies.updated`),
     unlink: db.prepare(`DELETE FROM worker_links WHERE host = ? AND session_id = ?`),
     link: db.prepare(`INSERT OR IGNORE INTO worker_links VALUES (?,?,?,?)`),
@@ -656,12 +656,15 @@ export function rebuildSessions(db: Database) {
       const prompt = newest.input + (newest.cache_read ?? 0) + (newest.cache_write ?? 0);
       // Per-request prompt size picks the Haiku 5.5 tier; a session total is not one prompt.
       const perReq = prompt / Math.max(1, Math.round((newest.message_count ?? 2) / 2));
+      // Savings are priced from the routed id (a pre-v6 copy has none: its `model`); a model the
+      // table cannot price saves nothing rather than a Sonnet guess.
+      const pm: string = newest.price_model ?? newest.model, priced = isPriced(pm);
       ins.run(bind({
         id, host, copies: group.length, title: newest.title, title_raw: newest.title_raw, model: newest.model, created, updated: newest.updated,
         created_day: dayOf(created), input: newest.input, output: newest.output, cache_read: newest.cache_read, cache_write: newest.cache_write,
         cost: newest.cost, message_count: newest.message_count,
-        saved: cacheSavings(newest.model, newest.input, newest.cache_read ?? 0, newest.cache_write ?? 0, 0, perReq),
-        saved_net: cacheNetSavings(newest.model, newest.input, newest.cache_read ?? 0, newest.cache_write ?? 0, 0, perReq),
+        saved: priced ? cacheSavings(pm, newest.input, newest.cache_read ?? 0, newest.cache_write ?? 0, 0, perReq) : 0,
+        saved_net: priced ? cacheNetSavings(pm, newest.input, newest.cache_read ?? 0, newest.cache_write ?? 0, 0, perReq) : 0,
         grain: covered ? "request" : "session",
       }));
     }

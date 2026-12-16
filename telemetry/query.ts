@@ -9,7 +9,7 @@
 
 import type { Database } from "bun:sqlite";
 import { dayOf, daysBetween, dayStartMs, nextDay, prevDay, weekdayOf } from "./tz.ts";
-import { modelPrices, cacheReadMultiplier } from "./pricing.ts";
+import { modelPrices, cacheReadMultiplier, isPriced } from "./pricing.ts";
 import { metaGet } from "./schema.ts";
 import { buildRollups, rollFromDb, mergeRoll, emptyRoll, hquantile, type Roll } from "./rollup.ts";
 
@@ -269,13 +269,15 @@ export class TelemetryQuery {
     const mw = where(f, "ts", "", ["miss_reason IS NOT NULL"]);
     const miss = this.all(`SELECT miss_reason reason, COUNT(*) count FROM requests INDEXED BY requests_miss ${mw.sql} GROUP BY 1 ORDER BY 2 DESC`, ...mw.args);
     const kw = where(f, "ts", "", ["keepwarm = 1"]);
-    const pings = this.all<{ model: string; cr: number; cost: number }>(`SELECT model, cache_read cr, cost FROM requests INDEXED BY requests_keepwarm ${kw.sql}`, ...kw.args);
+    // Priced from the routed id; a pre-v6 row has none, and its `model` prices the same (it came
+    // from the Anthropic transport).
+    const pings = this.all<{ model: string; cr: number; cost: number }>(`SELECT COALESCE(price_model, model) model, cache_read cr, cost FROM requests INDEXED BY requests_keepwarm ${kw.sql}`, ...kw.args);
     // A ping keeps a prefix warm; without it the next turn would rewrite that prefix at the 5m write
     // rate (1.25×) instead of reading it. Gross estimate: Σ cache_read × input × (1.25 − read multiplier).
     let kcost = 0, ksaved = 0;
     for (const p of pings) {
       kcost += p.cost;
-      ksaved += (p.cr / 1e6) * modelPrices(p.model, p.cr)[0] * (1.25 - cacheReadMultiplier(p.model));
+      if (isPriced(p.model)) ksaved += (p.cr / 1e6) * modelPrices(p.model, p.cr)[0] * (1.25 - cacheReadMultiplier(p.model));
     }
     return {
       daily,
